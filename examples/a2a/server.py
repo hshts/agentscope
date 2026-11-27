@@ -359,14 +359,14 @@ async def _build_agent(
                 ),
                 _processor.prompt_snippet,
             ]),
-            model=VolcengineChatModel(
-                credential=VolcengineCredential(
+            model=DeepSeekChatModel(
+                credential=DeepSeekCredential(
                     api_key=SecretStr(api_key),
-                    base_url= "https://ark.cn-beijing.volces.com/api/coding/v3",
+                    # base_url= "https://ark.cn-beijing.volces.com/api/coding/v3",
                 ),
                 model=model,
                 stream=True,
-                parameters= VolcengineChatModel.Parameters(thinking_enable=True),
+                parameters= DeepSeekChatModel.Parameters(thinking_enable=True),
             ),
  
  
@@ -673,10 +673,12 @@ async def emit_delete_surfaces(
 async def emit_agent_message(
     updater: TaskUpdater,
     parts: Sequence[Part],
+    massage_id: str | None = None,
 ) -> None:
     """Send agent output as an A2A Message on a working status update."""
     message = updater.new_agent_message(list(parts))
     message.extensions.append(A2UI_EXTENSION_URI)
+    message.message_id = massage_id if massage_id else  message.message_id
     await updater.update_status(
         TaskState.TASK_STATE_WORKING,
         message=message,
@@ -872,7 +874,7 @@ class AgentScopeExecutor(AgentExecutor):
 
         async for event in agent.reply_stream(agent_input,yield_final_msg=True):
             if isinstance(event, TextBlockDeltaEvent):
-                await emit_agent_message(updater, [Part(text=event.delta)])
+                await emit_agent_message(updater, [Part(text=event.delta)],event.block_id)
 
                 if a2ui_stream:
                     parts = to_a2a_parts(a2ui_stream.feed(event.delta),version=A2UI_VERSION)
@@ -1151,7 +1153,7 @@ def create_fastapi_app(
 async def main() -> None:
     """The main entry point of the server."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="ark-code-latest")
+    parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9999)
     parser.add_argument(
@@ -1166,7 +1168,7 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
-    api_key = os.environ.get("ARK_API_KEY")
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key: 
         raise RuntimeError(
             "Set the DEEPSEEK_API_KEY environment variable before running "
