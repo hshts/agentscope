@@ -33,21 +33,17 @@ import uvicorn
 from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.conversions import to_core_part
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes,create_rest_routes,add_a2a_routes_to_fastapi
-from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.server.tasks import TaskUpdater
 from a2a.types import (
     AgentCapabilities,  
     AgentCard,
-    AgentExtension,
     AgentInterface,
     AgentSkill,
-    Artifact,
     Message,
     Part,
-    Role,
     Task,
     TaskState,
     TaskStatus,
@@ -95,43 +91,33 @@ from agentscope.message import (
 )
 from agentscope.tool import Bash, Edit, Glob, Read, Toolkit, Write
 
-from a2ui.constants import A2UI_ACTIONS_KEY, A2UI_CLIENT_CAPABILITIES_KEY
+from chunk_merging_task_store import ChunkMergingTaskStore
+
+from a2ui.constants import A2UI_ACTIONS_KEY
+from a2ui.core import A2uiError
 from a2ui.core.basic_catalog import BasicCatalog
 from a2ui.core.schema import ProtocolVersion
-from a2ui.inference_formats import to_message_dicts
-from a2ui.core import A2uiError
-from a2ui.parser import (
-    A2uiPart,
-    ErrorPart,
-    Parser,
-    ResponsePart,
-    StreamPart,
-    TextPart,
-)
+from a2ui.parser import Parser
 from a2ui.processor import A2uiGenerator, CatalogConfig
-from a2ui.a2a import create_a2ui_part,to_a2a_parts,parse_content_to_parts
+from a2ui.a2a import (
+    A2UI_MIME_TYPE,
+    AGENT_EXTENSION_SUPPORTED_CATALOG_IDS_KEY,
+    get_a2ui_agent_extension,
+    get_a2ui_data,
+    get_a2ui_extension_uri,
+    renderer_capabilities_from_message,
+    to_a2a_parts,
+    stream_response_to_parts
+)
 
 
 
 A2UI_VERSION = ProtocolVersion.V1_0
-A2UI_MIME_TYPE = "application/a2ui+json"
-# v0.8 and v0.9 renderers tag their parts with this deprecated type.
-A2UI_DEPRECATED_MIME_TYPE = "application/json+a2ui"
-A2UI_MIME_TYPES = (A2UI_MIME_TYPE, A2UI_DEPRECATED_MIME_TYPE)
-A2UI_EXTENSION_URI = f"https://a2ui.org/a2a-extension/a2ui/{A2UI_VERSION}"
-CATALOG_IDS_KEY = "supportedCatalogIds"
-RENDERER_CAPABILITIES_KEYS = (
-    "a2uiRendererCapabilities",
-    A2UI_CLIENT_CAPABILITIES_KEY,
-)
-CONFIRM_ACTION = "agentscope.tool.confirm"
-REJECT_ACTION = "agentscope.tool.reject"
-
+A2UI_EXTENSION_URI = get_a2ui_extension_uri(A2UI_VERSION)
+CATALOG_IDS_KEY = AGENT_EXTENSION_SUPPORTED_CATALOG_IDS_KEY
 
 _BASIC_CATALOG = BasicCatalog(ProtocolVersion.V1_0)
-_AGENT_CATALOG = CatalogConfig.from_path(
-    str(Path(__file__).parent / "a2uiCatalog" / "catalog.json"),
-)
+_AGENT_CATALOG = CatalogConfig.from_path(str(Path(__file__).parent / "a2uiCatalog" / "catalog.json"))
 AGENT_CATALOG_ID = _AGENT_CATALOG.catalog.catalog_id
 SUPPORTED_CATALOG_IDS = [_BASIC_CATALOG.catalog_id, AGENT_CATALOG_ID]
 
@@ -160,49 +146,6 @@ def _json_value(payload: dict[str, Any]) -> struct_pb2.Value:
     return json_format.ParseDict(payload, struct_pb2.Value())
 
 
-def _part_mime_type(part: Part) -> str:
-    """Return the MIME type declared by a Part, falling back to its field."""
-    metadata = json_format.MessageToDict(part.metadata)
-    return metadata.get("mimeType") or part.media_type
-
-
-def _part_to_a2ui(part: Part | types_v03.Part | None) -> Any:
-    """Return the JSON payload of a 1.0 or legacy 0.3 A2UI DataPart."""
-    part = _core_part(part)
-    if part is None or part.WhichOneof("content") != "data":
-        return None
-    if _part_mime_type(part) not in A2UI_MIME_TYPES:
-        return None
-    return json_format.MessageToDict(part.data)
-
-
-def _payload_actions(payload: Any) -> list[dict[str, Any]]:
-    """Read the A2UI actions from a decoded A2UI message or message list."""
-    if payload is None:
-        return []
-
-    actions: list[dict[str, Any]] = []
-    items = payload if isinstance(payload, list) else [payload]
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        # v1.0 renderers send `action`, older ones `userAction`.
-        action = item.get(A2UI_ACTIONS_KEY) or item.get("userAction")
-        if not isinstance(action, dict) or not isinstance(
-            action.get("name"),
-            str,
-        ):
-            continue
-        action_context = action.get("context", {})
-        actions.append(
-            {
-                "name": action["name"],
-                "context": (
-                    action_context if isinstance(action_context, dict) else {}
-                ),
-            },
-        )
-    return actions
 
 
 def _part_to_block(part: Part) -> TextBlock | DataBlock | None:
@@ -281,16 +224,16 @@ def _extract_user_content(
             if block is not None:
                 content.append(block)
         elif kind == "data":
-            payload = _part_to_a2ui(part)
-            if payload is not None:
-                part_actions = _payload_actions(payload)
-                if part_actions:
-                    actions.extend(part_actions)
-                    continue
-            part_data = json_format.MessageToDict(part.data)
-            part_metadata = json_format.MessageToDict(part.metadata)
-            if part_metadata.get("ui.kind") == "hitl_decision":
-                hitl_decision = part_data
+            data = get_a2ui_data(part)
+            if data is not None:
+                actions.append(data)
+                continue
+            if (json_format.MessageToDict(part.metadata).get("ui.kind")== "hitl_decision"):
+                hitl_decision = (
+                    data
+                    if data is not None
+                    else json_format.MessageToDict(part.data)
+                )
                 continue
             block = _part_to_block(part)
             if block is not None:
@@ -300,20 +243,6 @@ def _extract_user_content(
         a2ui_actions=actions,
         hitl_decision=hitl_decision,
     )
-
-
-def _agent_a2ui_extension() -> AgentExtension:
-    """Advertise the A2UI 1.0 extension and the catalogs this agent produces."""
-    return AgentExtension(
-        uri=A2UI_EXTENSION_URI,
-        description="Provides agent driven UI using the A2UI JSON format.",
-        required=False,
-        params=json_format.ParseDict(
-            {CATALOG_IDS_KEY: SUPPORTED_CATALOG_IDS},
-            struct_pb2.Struct(),
-        ),
-    )
-
 
 def _create_agent_card(base_url: str) -> AgentCard:
     """Build the public AgentCard, including A2UI 1.0 extension support."""
@@ -333,7 +262,7 @@ def _create_agent_card(base_url: str) -> AgentCard:
         ],
         capabilities=AgentCapabilities(
             streaming=True,
-            extensions=[_agent_a2ui_extension()],
+            extensions=[get_a2ui_agent_extension(version=A2UI_VERSION, supported_catalog_ids=SUPPORTED_CATALOG_IDS)],
         ),
         default_input_modes=["text/plain", A2UI_MIME_TYPE],
         default_output_modes=["text/plain", A2UI_MIME_TYPE],
@@ -397,7 +326,6 @@ async def _build_agent(
     return agent
 
 
-
 def _a2a_message(
     context_or_message: RequestContext | Message,
 ) -> Message | None:
@@ -407,44 +335,32 @@ def _a2a_message(
     return context_or_message.message
 
 
-def _renderer_capabilities(
-    context_or_message: RequestContext | Message,
-) -> dict[str, Any] | None:
-    """Read the renderer's own A2UI capabilities from the message metadata."""
-    message = _a2a_message(context_or_message)
-    if message is None:
-        return None
-    metadata = json_format.MessageToDict(message.metadata)
-    for key in RENDERER_CAPABILITIES_KEYS:
-        capabilities = metadata.get(key)
-        if capabilities is None:
-            continue
-        if isinstance(capabilities, str):
-            try:
-                capabilities = json.loads(capabilities)
-            except ValueError:
-                return None
-        if isinstance(capabilities, dict):
-            return capabilities
-    return None
+# def _renderer_is_supports_a2ui(
+#     context_or_message: RequestContext | Message,
+# ) -> bool:
+#     """Use A2UI only when the renderer negotiates the extension or the catalog."""
+#     if isinstance(context_or_message, RequestContext) and (
+#         A2UI_EXTENSION_URI
+#         in (context_or_message.requested_extensions or [])
+#     ):
+#         return True
 
-
-def _renderer_is_supports_a2ui(
-    context_or_message: RequestContext | Message,
-) -> bool:
-    """Use A2UI only when the renderer negotiates the extension or the catalog."""
-    if isinstance(context_or_message, RequestContext) and (A2UI_EXTENSION_URI in (context_or_message.requested_extensions or [])):
-        return True
-
-    capabilities = _renderer_capabilities(context_or_message)
-    if capabilities is None:
-        return False
-    version_capabilities = capabilities.get(A2UI_VERSION, {})
-    supported = (version_capabilities.get(CATALOG_IDS_KEY, [])
-        if isinstance(version_capabilities, dict)
-        else []
-    )
-    return AGENT_CATALOG_ID in supported
+#     try:
+#         capabilities = renderer_capabilities_from_message(
+#             _a2a_message(context_or_message),
+#             A2UI_VERSION,
+#         )
+#     except A2uiError:
+#         return False
+#     if capabilities is None:
+#         return False
+#     version_capabilities = capabilities.get(A2UI_VERSION, {})
+#     supported = (
+#         version_capabilities.get(CATALOG_IDS_KEY, [])
+#         if isinstance(version_capabilities, dict)
+#         else []
+#     )
+#     return AGENT_CATALOG_ID in supported
 
 
 
@@ -564,245 +480,6 @@ def _set_task_pending_confirm(
         )
 
 
-class ChunkMergingTaskStore(InMemoryTaskStore):
-    """In-memory task store that merges streaming chunk messages.
-
-    During streaming every text delta is published as its own A2A ``Message``
-    that reuses the reply block's ``message_id``. The SDK's ``TaskManager``
-    persists each such status update, so an unmodified store ends up with one
-    history entry per chunk. This store concatenates chunks that share a
-    ``message_id`` on ``save``, so the persisted task carries a single
-    complete message per block instead of one entry per chunk.
-
-    Writes are debounced per task: while a task is ``working``, ``save`` only
-    merges the new chunk into the in-memory task and resets a short timer, so
-    a stream of chunks collapses into one batched write once the stream
-    pauses. Reads (`get`) serve the pending in-memory state, so `tasks/get`
-    always sees the accumulated reply. Terminal and parked states (completed,
-    failed, canceled, input/auth required, …) flush immediately.
-    """
-
-    def __init__(
-        self,
-        flush_interval: float = 0.1,
-        **kwargs: Any,
-    ) -> None:
-        """Initialize the store.
-
-        Args:
-            flush_interval: Debounce delay in seconds. ``0`` disables
-                batching and writes through on every ``save``.
-        """
-        super().__init__(**kwargs)
-        self._flush_interval = flush_interval
-        self._pending: dict[str, Task] = {}
-        self._pending_context: dict[str, ServerCallContext] = {}
-        self._timers: dict[str, asyncio.Task] = {}
-
-    @staticmethod
-    def _merge_messages(messages: Sequence[Message]) -> list[Message]:
-        """Merge chunks that share a ``message_id`` into one message.
-
-        Streaming deltas of one reply are separate messages with the same
-        ``message_id`` (the block id) and role; their parts are folded into
-        the block's message and consecutive text parts are coalesced into a
-        single text part. Repeated snapshots of a block (same text already
-        merged) are skipped, so re-publishing a complete message never
-        duplicates it. Messages with a unique ``message_id`` (user turns,
-        A2UI data parts, complete messages) pass through untouched.
-        """
-        merged: list[Message] = []
-        index: dict[tuple[str, Role], Message] = {}
-        for message in messages:
-            key = (message.message_id, message.role)
-            target = index.get(key)
-            if target is None:
-                index[key] = message
-                ChunkMergingTaskStore._coalesce_parts(message)
-                merged.append(message)
-            else:
-                ChunkMergingTaskStore._merge_into(target, message)
-        return merged
-
-    @staticmethod
-    def _merge_into(target: Message, message: Message) -> None:
-        """Fold ``message`` into ``target``, appending only new content.
-
-        Text parts append only the delta beyond what ``target`` already
-        holds; a part already fully contained in ``target`` (a repeated
-        snapshot of the same block) is skipped. Non-text parts are appended
-        as-is.
-        """
-        for part in message.parts:
-            if part.WhichOneof("content") != "text":
-                target.parts.append(part)
-                continue
-            if not target.parts:
-                target.parts.append(part)
-                continue
-            last = target.parts[-1]
-            if last.WhichOneof("content") != "text":
-                target.parts.append(part)
-                continue
-            if part.text.startswith(last.text):
-                # Re-published snapshot: everything is already merged.
-                delta = part.text[len(last.text):]
-                if delta:
-                    last.text += delta
-            else:
-                last.text += part.text
-
-    @staticmethod
-    def _append_parts(
-        message: Message | Artifact, parts: Sequence[Part]
-    ) -> None:
-        """Append ``parts``, merging consecutive text parts."""
-        for part in parts:
-            if (
-                part.WhichOneof("content") == "text"
-                and message.parts
-                and message.parts[-1].WhichOneof("content") == "text"
-            ):
-                message.parts[-1].text += part.text
-            else:
-                message.parts.append(part)
-
-    @staticmethod
-    def _coalesce_parts(message: Message | Artifact) -> None:
-        """Collapse consecutive text parts into a single one.
-
-        Non-text parts (e.g. A2UI data parts) stay in their stream position
-        and delimit separate text runs.
-        """
-        parts = list(message.parts)
-        del message.parts[:]
-        ChunkMergingTaskStore._append_parts(message, parts)
-
-    @staticmethod
-    def _merge_task(task: Task) -> None:
-        """Merge streaming chunks of ``task`` in place (message + artifacts).
-
-        ``status.message`` carries the newest chunk while older chunks live
-        in ``history``; the two are merged as one stream and split back the
-        same way (newest on ``status.message``) so the SDK invariants still
-        hold. Each chunk is folded into its block exactly once: the merged
-        block replaces the older chunks in ``history``, and ``status.message``
-        gets a copy of the complete block, so the same content is never
-        extended twice when the SDK moves it into ``history`` on the next
-        save. Messages with a unique ``message_id`` (user turns, A2UI data
-        parts, complete messages) pass through untouched. Artifact chunks
-        streamed with ``add_artifact`` are coalesced the same way:
-        consecutive text parts of each artifact become a single text part.
-        """
-        status = task.status
-        has_status_message = status.HasField("message")
-        messages: list[Message] = list(task.history)
-        if has_status_message:
-            # The SDK builds each status from the same protobuf sub-message,
-            # so the status message may share parts containers with an older
-            # snapshot. Copy it first so merging never aliases those.
-            fresh = Message()
-            fresh.CopyFrom(status.message)
-            messages.append(fresh)
-        merged = ChunkMergingTaskStore._merge_messages(messages)
-        del task.history[:]
-        task.history.extend(merged[:-1] if has_status_message else merged)
-        for artifact in task.artifacts:
-            ChunkMergingTaskStore._coalesce_parts(artifact)
-        if has_status_message:
-            status.message.Clear()
-            status.message.CopyFrom(merged[-1])
-
-    async def save(
-        self, task: Task, context: ServerCallContext
-    ) -> None:
-        """Merge chunks into ``task`` and schedule a batched store write.
-
-        While the task is in a streaming state (``working``) the write is
-        debounced: the merged task is kept in memory and a short timer is
-        reset, so a burst of chunk events collapses into a single write.
-        Non-streaming states (terminal, input/auth required) flush
-        immediately because nothing follows them. ``flush_interval == 0``
-        disables batching entirely (write-through).
-        """
-        ChunkMergingTaskStore._merge_task(task)
-        if (
-            self._flush_interval <= 0
-            or task.status.state != TaskState.TASK_STATE_WORKING
-        ):
-            await self._flush(task, context)
-            return
-        self._pending[task.id] = task
-        self._pending_context[task.id] = context
-        self._arm_timer(task.id)
-
-    async def _flush(
-        self, task: Task, context: ServerCallContext
-    ) -> None:
-        """Write a single task to the underlying store, dropping its timer.
-
-        When the task is still pending the pending object is flushed instead:
-        it already carries every chunk merged so far, while the ``task``
-        passed in by the SDK may share protobuf sub-messages with an earlier
-        pending snapshot, which re-merging would double-append.
-        """
-        pending = self._pending.pop(task.id, None)
-        context = self._pending_context.pop(task.id, context)
-        self._cancel_timer(task.id)
-        if pending is not None:
-            ChunkMergingTaskStore._merge_task(pending)
-            await super().save(pending, context)
-            return
-        await super().save(task, context)
-
-    def _cancel_timer(self, task_id: str) -> None:
-        """Cancel the debounce timer of ``task_id``, if any."""
-        timer = self._timers.pop(task_id, None)
-        if timer is not None and not timer.done():
-            timer.cancel()
-
-    def _arm_timer(self, task_id: str) -> None:
-        """Reset the debounce timer of ``task_id`` to ``_flush_interval``."""
-        self._cancel_timer(task_id)
-        self._timers[task_id] = asyncio.create_task(
-            self._flush_pending(task_id),
-        )
-
-    async def _flush_pending(self, task_id: str) -> None:
-        """Flush the pending task after the debounce window elapsed."""
-        await asyncio.sleep(self._flush_interval)
-        task = self._pending.pop(task_id, None)
-        context = self._pending_context.pop(task_id, None)
-        self._timers.pop(task_id, None)
-        if task is None or context is None:
-            return
-        await super().save(task, context)
-
-    async def get(
-        self, task_id: str, context: ServerCallContext
-    ) -> Task | None:
-        """Return the pending in-memory task, falling back to the store.
-
-        During streaming the pending task already carries every merged chunk,
-        so ``tasks/get`` observes the accumulated reply without waiting for
-        the debounced write.
-        """
-        if task_id in self._pending:
-            return self._pending[task_id]
-        return await super().get(task_id, context)
-
-    async def delete(
-        self, task_id: str, context: ServerCallContext
-    ) -> None:
-        """Delete a task, cancelling any pending debounce timer."""
-        self._cancel_timer(task_id)
-        self._pending.pop(task_id, None)
-        self._pending_context.pop(task_id, None)
-        await super().delete(task_id, context)
-
-
-
-
 class AgentScopeExecutor(AgentExecutor):
     """Run one AgentScope agent per A2A context."""
 
@@ -852,9 +529,6 @@ class AgentScopeExecutor(AgentExecutor):
         agent_input = _contents_to_userMsg(context, task)
 
         a2ui_stream = (
-            # "continue" keeps the stream alive after a rejected block: a bad
-            # DSL block yields an ErrorPart instead of closing the stream and
-            # crashing the task on the next text delta.
             parser.open_stream(after_rejected_block="continue")
             if parser is not None
             else None
@@ -868,6 +542,9 @@ class AgentScopeExecutor(AgentExecutor):
             if isinstance(event, TextBlockDeltaEvent):
 
                 if a2ui_stream:
+                    # async for part in stream_response_to_parts(stream=a2ui_stream, token_stream= event.delta, version=A2UI_VERSION):
+                    #     await emit_agent_message(updater, [part])
+                    
                     parts = to_a2a_parts(a2ui_stream.feed(event.delta),version=A2UI_VERSION)
                     for part in parts:
                         if part.WhichOneof('content')=='data':
@@ -1090,8 +767,6 @@ def create_fastapi_app(
     add_a2a_routes_to_fastapi(
         app,
         agent_card_routes=create_agent_card_routes(card),
-        # jsonrpc_routes_v0_3=create_jsonrpc_routes(handler, rpc_url='/v0.3',enable_v0_3_compat=True,),
-        # rest_routes_v0_3=create_rest_routes(handler, path_prefix="/rest/v0.3", enable_v0_3_compat=True),
         jsonrpc_routes=create_jsonrpc_routes(handler, rpc_url='/',enable_v0_3_compat=True),
         rest_routes=create_rest_routes(handler, path_prefix="",enable_v0_3_compat=True),
    )
