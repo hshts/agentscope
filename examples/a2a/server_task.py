@@ -205,38 +205,40 @@ def _payload_actions(payload: Any) -> list[dict[str, Any]]:
     return actions
 
 
-def _raw_part_to_block(part: Part) -> DataBlock | None:
-    """Convert a raw byte Part into an AgentScope DataBlock."""
-    if not part.raw:
+def _part_to_block(part: Part) -> TextBlock | DataBlock | None:
+    """Convert a Part into an AgentScope content block.
+
+    Text Parts become :class:`TextBlock`; raw and URL Parts become
+    :class:`DataBlock`; other data Parts become a JSON :class:`TextBlock`.
+    Empty parts return ``None``.
+    """
+    kind = part.WhichOneof("content")
+    if kind == "text":
+        if part.text:
+            return TextBlock(text=part.text)
         return None
-    return DataBlock(
-        source=Base64Source(
-            data=base64.b64encode(part.raw).decode("ascii"),
-            media_type=part.media_type or "application/octet-stream",
-        ),
-        name=part.filename or None,
-    )
-
-
-def _url_part_to_block(part: Part) -> DataBlock | None:
-    """Convert a URL Part into an AgentScope DataBlock."""
-    if not part.url:
-        return None
-    return DataBlock(
-        source=URLSource(
-            url=AnyUrl(part.url),
-            media_type=part.media_type or "application/octet-stream",
-        ),
-        name=part.filename or None,
-    )
-
-
-def _data_part_to_text(part: Part) -> TextBlock | None:
-    """Convert a non-A2UI data Part into a JSON text block."""
-    payload = json_format.MessageToDict(part.data)
-    if payload in (None, "", [], {}):
-        return None
-    return TextBlock(text=json.dumps(payload, ensure_ascii=False))
+    if kind == "raw" and part.raw:
+        return DataBlock(
+            source=Base64Source(
+                data=base64.b64encode(part.raw).decode("ascii"),
+                media_type=part.media_type or "application/octet-stream",
+            ),
+            name=part.filename or None,
+        )
+    if kind == "url" and part.url:
+        return DataBlock(
+            source=URLSource(
+                url=AnyUrl(part.url),
+                media_type=part.media_type or "application/octet-stream",
+            ),
+            name=part.filename or None,
+        )
+    if kind == "data":
+        payload = json_format.MessageToDict(part.data)
+        if payload in (None, "", [], {}):
+            return None
+        return TextBlock(text=json.dumps(payload, ensure_ascii=False))
+    return None
 
 
 @dataclass
@@ -244,7 +246,8 @@ class _UserContent:
     """User content blocks plus the A2UI actions carried by a message."""
 
     content: list[TextBlock | DataBlock]
-    actions: list[dict[str, Any]]
+    a2ui_actions: list[dict[str, Any]]
+    hitl_decision: dict[str, Any] | None = None
 
 
 def _extract_user_content(
@@ -260,23 +263,21 @@ def _extract_user_content(
     message = _a2a_message(context_or_message)
     content: list[TextBlock | DataBlock] = []
     actions: list[dict[str, Any]] = []
+    hitl_decision: dict[str, Any] | None = None
     if message is None:
-        return _UserContent(content=content, actions=actions)
+        return _UserContent(
+            content=content,
+            a2ui_actions=actions,
+            hitl_decision=hitl_decision,
+        )
 
     for raw_part in message.parts:
         part = _core_part(raw_part)
         if part is None:
             continue
         kind = part.WhichOneof("content")
-        if kind == "text":
-            if part.text:
-                content.append(TextBlock(text=part.text))
-        elif kind == "raw":
-            block = _raw_part_to_block(part)
-            if block is not None:
-                content.append(block)
-        elif kind == "url":
-            block = _url_part_to_block(part)
+        if kind in ("text", "raw", "url"):
+            block = _part_to_block(part)
             if block is not None:
                 content.append(block)
         elif kind == "data":
@@ -286,11 +287,19 @@ def _extract_user_content(
                 if part_actions:
                     actions.extend(part_actions)
                     continue
-            block = _data_part_to_text(part)
+            part_data = json_format.MessageToDict(part.data)
+            part_metadata = json_format.MessageToDict(part.metadata)
+            if part_metadata.get("ui.kind") == "hitl_decision":
+                hitl_decision = part_data
+                continue
+            block = _part_to_block(part)
             if block is not None:
                 content.append(block)
-    return _UserContent(content=content, actions=actions)
-
+    return _UserContent(
+        content=content,
+        a2ui_actions=actions,
+        hitl_decision=hitl_decision,
+    )
 
 
 def _agent_a2ui_extension() -> AgentExtension:
@@ -424,300 +433,135 @@ def _renderer_is_supports_a2ui(
     context_or_message: RequestContext | Message,
 ) -> bool:
     """Use A2UI only when the renderer negotiates the extension or the catalog."""
-    if isinstance(context_or_message, RequestContext) and (
-        A2UI_EXTENSION_URI in (context_or_message.requested_extensions or [])
-    ):
+    if isinstance(context_or_message, RequestContext) and (A2UI_EXTENSION_URI in (context_or_message.requested_extensions or [])):
         return True
 
     capabilities = _renderer_capabilities(context_or_message)
     if capabilities is None:
         return False
     version_capabilities = capabilities.get(A2UI_VERSION, {})
-    supported = (
-        version_capabilities.get(CATALOG_IDS_KEY, [])
+    supported = (version_capabilities.get(CATALOG_IDS_KEY, [])
         if isinstance(version_capabilities, dict)
         else []
     )
     return AGENT_CATALOG_ID in supported
 
 
-def _extract_a2ui_actions(
-    context_or_message: RequestContext | Message,
-) -> list[dict[str, Any]]:
-    """Read renderer actions from the A2UI DataParts in the A2A message."""
-    return _extract_user_content(context_or_message).actions
 
+def _contents_to_userMsg(
+    context: RequestContext,
+    task: Task,
+) -> Msg | UserConfirmResultEvent:
+    """Convert an A2A user turn into the input the agent consumes.
 
-def _action_to_query(
-    actions: list[dict[str, Any]],
-    text_input: str,
-    pending_confirmation: RequireUserConfirmEvent | None = None,
-) -> str | UserConfirmResultEvent:
-    """Describe renderer actions as text the agent can answer.
-
-    CONFIRM_ACTION/REJECT_ACTION actions that resolve a pending
-    :class:`RequireUserConfirmEvent` are converted into a
-    :class:`UserConfirmResultEvent` instead of a text turn, so the agent
-    can resume the parked reply with the user's per-tool-call decision.
+    A2UI actions and native ``hitl_decision`` replies resolve against any
+    parked confirmation: a ``hitl_decision`` resumes the suspended reply as a
+    :class:`UserConfirmResultEvent` (clearing the parked state in the same
+    step); everything else becomes a :class:`UserMsg` carrying the turn's
+    text and attachments, with renderer input described as text so the agent
+    still sees it.
     """
-    if pending_confirmation is not None:
-        confirm_ids = {
-            action["context"].get("toolCallId")
-            for action in actions
-            if action["name"] == CONFIRM_ACTION
-        }
-        reject_ids = {
-            action["context"].get("toolCallId")
-            for action in actions
-            if action["name"] == REJECT_ACTION
-        }
-        if confirm_ids or reject_ids:
-            confirm_results = []
-            for tool_call in pending_confirmation.tool_calls:
-                if tool_call.id in confirm_ids:
-                    confirm_results.append(
-                        ConfirmResult(confirmed=True, tool_call=tool_call),
-                    )
-                elif tool_call.id in reject_ids:
-                    confirm_results.append(
-                        ConfirmResult(confirmed=False, tool_call=tool_call),
-                    )
-            if confirm_results:
-                return UserConfirmResultEvent(
-                    reply_id=pending_confirmation.reply_id,
-                    confirm_results=confirm_results,
-                )
-        tool_call_ids = {t.id for t in pending_confirmation.tool_calls}
-        if any(tool_call_ids & (confirm_ids | reject_ids)):
-            logger.warning(
-                "Ignored A2UI confirm/reject actions for pending tool calls.",
+    user_input = context.get_user_input()
+    user_content = _extract_user_content(context)
+    actions = user_content.a2ui_actions
+    hitl_decision = user_content.hitl_decision
+    pending_confirmation = _get_task_pending_confirm(task)
+
+    # A native HITL reply (`ui.kind = hitl_decision`) decides every parked
+    # tool call in one go and resumes the agent's suspended reply.
+    if pending_confirmation is not None and hitl_decision is not None:
+        confirm_results = [
+            ConfirmResult(
+                confirmed=bool(hitl_decision.get("approved", False)),
+                tool_call=tool_call,
             )
-    lines = [
-        f'A2UI action "{action["name"]}" with context '
-        f"{json.dumps(action['context'], ensure_ascii=False)}"
-        for action in actions
-    ]
-    if text_input.strip():
-        lines.append(text_input.strip())
-    return "\n".join(lines)
-
-
-
-def _stable_surface_id(kind: str, task_id: str, item_id: str = "") -> str:
-    """Create a stable, renderer-safe ID without exposing arbitrary tool IDs."""
-    key = f"{kind}:{task_id}:{item_id}"
-    return f"agentscope-{kind}-{uuid.uuid5(uuid.NAMESPACE_URL, key).hex}"
-
-
-def _tool_component(
-    name: str,
-    status: str,
-    arguments: str | None = None,
-    result: str | None = None,
-    status_text: str | None = None,
-) -> dict[str, Any]:
-    """Build a ToolCall component using the custom catalog's property names."""
-    component: dict[str, Any] = {
-        "id": "root",
-        "component": "ToolCall",
-        "name": name,
-        "status": status,
-    }
-    if arguments:
-        component["arguments"] = arguments
-    if result:
-        component["result"] = result
-    if status_text:
-        component["statusText"] = status_text
-    return component
-
-
-def _thinking_component(
-    text: str,
-    status: str,
-    append: str | None = None,
-    details: str | None = None,
-) -> dict[str, Any]:
-    """Build a ThinkingBar component."""
-    component: dict[str, Any] = {
-        "id": "root",
-        "component": "ThinkingBar",
-        "text": text,
-        "status": status,
-    }
-    # Only carry `append`/`details` when set: null values would fail the
-    # properties' string schemas and make the renderer drop the component.
-    if append:
-        component["append"] = append
-    if details:
-        component["details"] = details
-    return component
-
-
-def _human_confirm_component(tool_call: ToolCallBlock) -> dict[str, Any]:
-    """Build a confirmation card whose actions identify the pending tool call."""
-    return {
-        "id": "root",
-        "component": "HumanConfirm",
-        "title": f"Allow {tool_call.name}?",
-        "message": (
-            f"The agent wants to run {tool_call.name} with these arguments:\n"
-            f"{tool_call.input or '{}'}"
-        ),
-        "severity": "warning",
-        "confirmLabel": "Allow",
-        "cancelLabel": "Reject",
-        "confirmAction": {
-            "event": {
-                "name": CONFIRM_ACTION,
-                "context": {"toolCallId": tool_call.id},
-            },
-        },
-        "cancelAction": {
-            "event": {
-                "name": REJECT_ACTION,
-                "context": {"toolCallId": tool_call.id},
-            },
-        },
-    }
-
-
-
-async def emit_component(
-    task: Task,
-    updater: TaskUpdater,
-    surface_id: str,
-    component: dict[str, Any],
-) -> None:
-    """Create or update a custom-catalog component surface."""
-    surfaces = _task_surfaces(task)
-    if surface_id in surfaces:
-        envelope = {
-            "version": A2UI_VERSION,
-            "updateComponents": {
-                "surfaceId": surface_id,
-                "components": [component],
-            },
-        }
-    else:
-        envelope = {
-            "version": A2UI_VERSION,
-            "createSurface": {
-                "surfaceId": surface_id,
-                "catalogId": AGENT_CATALOG_ID,
-                "components": [component],
-            },
-        }
-    await emit_agent_message(updater,[create_a2ui_part(envelope,A2UI_VERSION)],)
-    _save_task_surfaces(task, surfaces | {surface_id})
-
-
-
-async def emit_confirmation(
-    task: Task,
-    updater: TaskUpdater,
-    confirmation: RequireUserConfirmEvent,
-    is_supports_a2ui: bool,
-) -> None:
-    """Present the confirmation and park the A2A task at input-required."""
-    if is_supports_a2ui:
-        for tool_call in confirmation.tool_calls:
-            await emit_component(
-                task,
-                updater,
-                _stable_surface_id("confirm", task.id, tool_call.id),
-                _human_confirm_component(tool_call),
+            for tool_call in pending_confirmation.tool_calls
+        ]
+        if confirm_results:
+            _set_task_pending_confirm(task, None)
+            return UserConfirmResultEvent(
+                reply_id=pending_confirmation.reply_id,
+                confirm_results=confirm_results,
             )
-        await updater.requires_input()
-    else:
-        tool_call = confirmation.tool_calls[0]
-        prompt = (
-            f"Allow tool {tool_call.name} with arguments "
-            f"{tool_call.input or '{}'}? Reply yes or no."
-        )
-        await updater.requires_input(
-            updater.new_agent_message([Part(text=prompt)]),
-        )
 
+    # A normal user turn: text plus attachments; renderer input is folded in
+    # as text (attachments only are kept from the raw parts).
+    blocks: list[TextBlock | DataBlock] = list(user_content.content)
+    if actions is not None:
+        lines = [
+            f'A2UI action "{action["name"]}" with context '
+            f"{json.dumps(action['context'], ensure_ascii=False)}"
+            for action in actions
+        ]
 
-async def emit_delete_surfaces(
-    task: Task,
-    updater: TaskUpdater,
-    confirmation_result: UserConfirmResultEvent | None,
-) -> None:
-    """Remove confirmation cards after their result is accepted.
+        blocks.insert(0, TextBlock(text="\n".join(lines)))
+    if not blocks and user_input.strip():
+        # Contexts that only expose ``get_user_input`` (no parts).
+        blocks = [TextBlock(text=user_input)]
+    return UserMsg(name="user", content=blocks)
 
-    Only surfaces already created for the pending tool calls are deleted,
-    and their IDs are dropped from the task metadata so the card is
-    recreated if the same tool call asks for confirmation again.
-    """
-    surfaces = _task_surfaces(task)
-    results = (
-        confirmation_result.confirm_results
-        if confirmation_result is not None
-        else []
-    )
-    for result in results:
-        surface_id = _stable_surface_id(
-            "confirm",
-            task.id,
-            result.tool_call.id,
-        )
-        if surface_id not in surfaces:
-            continue
-        await emit_agent_message(
-            updater,
-            [
-                create_a2ui_part({
-                    "version": A2UI_VERSION,
-                    "deleteSurface": {"surfaceId": surface_id},
-                }),
-            ],
-        
-        )
-        surfaces.remove(surface_id)
-    _save_task_surfaces(task, surfaces)
 
 
 async def emit_agent_message(
     updater: TaskUpdater,
     parts: Sequence[Part],
     massage_id: str | None = None,
-    metadata: dict[str, Any] | None =None
+    metadata: dict[str, Any] | None =None,
+    task_state:TaskState =TaskState.TASK_STATE_WORKING,
 ) -> None:
     """Send agent output as an A2A Message on a working status update."""
     message = updater.new_agent_message(list(parts),metadata=metadata)
     message.extensions.append(A2UI_EXTENSION_URI)
     message.message_id = massage_id if massage_id else  message.message_id
     await updater.update_status(
-        TaskState.TASK_STATE_WORKING,
+        state=task_state,
         message=message,
     )
 
 
-SURFACES_KEY = "a2uiSurfaces"
 PENDING_CONFIRM_KEY = "pendingConfirmation"
-
-
-def _task_metadata(task: Task) -> dict[str, Any]:
-    """Read the task metadata as a plain dict."""
-    return json_format.MessageToDict(task.metadata)
 
 
 def _update_task_metadata(task: Task, updates: dict[str, Any]) -> None:
     """Merge ``updates`` into the task metadata, keeping other keys."""
-    merged = {**_task_metadata(task), **updates}
+    merged = {**json_format.MessageToDict(task.metadata), **updates}
     task.metadata.CopyFrom(json_format.ParseDict(merged, struct_pb2.Struct()))
 
 
-def _task_surfaces(task: Task) -> set[str]:
-    """Read the set of emitted A2UI surface IDs from the task metadata."""
-    return set(_task_metadata(task).get(SURFACES_KEY, []))
+def _get_task_pending_confirm(
+        task: Task,
+    ) -> RequireUserConfirmEvent | None:
+        """Rebuild the parked confirmation from the task metadata."""
+        data = json_format.MessageToDict(task.metadata).get(PENDING_CONFIRM_KEY)
+        if not data:
+            return None
+        return RequireUserConfirmEvent(
+            reply_id=data["reply_id"],
+            tool_calls=[
+                ToolCallBlock(**tool_call) for tool_call in data["tool_calls"]
+            ],
+        )
 
-
-def _save_task_surfaces(task: Task, surfaces: set[str]) -> None:
-    """Persist the surface IDs on the task so they survive the request."""
-    _update_task_metadata(task, {SURFACES_KEY: sorted(surfaces)})
+def _set_task_pending_confirm(
+        task: Task,
+        confirmation: RequireUserConfirmEvent | None,
+    ) -> None:
+        """Persist (or clear) the parked confirmation on the task metadata."""
+        if confirmation is None:
+            _update_task_metadata(task, {PENDING_CONFIRM_KEY: None})
+            return
+        _update_task_metadata(
+            task,
+            {
+                PENDING_CONFIRM_KEY: {
+                    "reply_id": confirmation.reply_id,
+                    "tool_calls": [
+                        tool_call.model_dump(mode="json")
+                        for tool_call in confirmation.tool_calls
+                    ],
+                },
+            },
+        )
 
 
 class ChunkMergingTaskStore(InMemoryTaskStore):
@@ -976,45 +820,7 @@ class AgentScopeExecutor(AgentExecutor):
         self._agents: dict[str, Agent] = {}
 
 
-    @classmethod
-    def _task_pending_confirm(
-        cls,
-        task: Task,
-    ) -> RequireUserConfirmEvent | None:
-        """Rebuild the parked confirmation from the task metadata."""
-        data = _task_metadata(task).get(PENDING_CONFIRM_KEY)
-        if not data:
-            return None
-        return RequireUserConfirmEvent(
-            reply_id=data["reply_id"],
-            tool_calls=[
-                ToolCallBlock(**tool_call) for tool_call in data["tool_calls"]
-            ],
-        )
-
-    @classmethod
-    def _set_task_pending_confirm(
-        cls,
-        task: Task,
-        confirmation: RequireUserConfirmEvent | None,
-    ) -> None:
-        """Persist (or clear) the parked confirmation on the task metadata."""
-        if confirmation is None:
-            _update_task_metadata(task, {PENDING_CONFIRM_KEY: None})
-            return
-        _update_task_metadata(
-            task,
-            {
-                PENDING_CONFIRM_KEY: {
-                    "reply_id": confirmation.reply_id,
-                    "tool_calls": [
-                        tool_call.model_dump(mode="json")
-                        for tool_call in confirmation.tool_calls
-                    ],
-                },
-            },
-        )
-
+ 
 
     async def execute(
         self,
@@ -1037,71 +843,14 @@ class AgentScopeExecutor(AgentExecutor):
         awaiting_confirmation = False
         task = context.current_task
         if task is None:
-            # The task manager saves this exact object, so metadata
-            # mutations (A2UI surface tracking) survive across requests.
-            task = Task(
-                id=task_id,
-                context_id=context_id,
-                status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-            )
+            task = Task(id=task_id,context_id=context_id, status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),)
             await event_queue.enqueue_event(task)
 
-        # The Task must be enqueued before any status update, otherwise the
-        # handler rejects events with "Agent should enqueue Task before
-        # TaskStatusUpdateEvent".
         updater = TaskUpdater(event_queue, task_id, context_id)
         await updater.start_work()
 
+        agent_input = _contents_to_userMsg(context, task)
 
-
-        user_input = context.get_user_input()
-        user_content = _extract_user_content(context)
-        is_supports_a2ui = _renderer_is_supports_a2ui(context)
-        actions = user_content.actions
-        if actions:
-                # The renderer clicked a surface the model generated, so the
-                # action is a normal user turn, not a tool decision.
-            logger.info(
-                "Received A2UI action(s): %s",
-                 [action["name"] for action in actions],
-                )
-            action_result = _action_to_query(
-                actions,
-                user_input,
-                self._task_pending_confirm(task),
-            )
-            if isinstance(action_result, UserConfirmResultEvent):
-                logger.info("Resume pending tool confirmation: %s", [
-                    r.tool_call.id for r in action_result.confirm_results
-                ])
-                self._set_task_pending_confirm(task, None)
-            user_input = action_result
-
-
-        if isinstance(user_input, UserConfirmResultEvent):
-            agent_input = user_input
-            # The user answered: drop the cards that asked for the decision so
-            # the renderer only shows the resumed tool activity.
-            await emit_delete_surfaces(task, updater, user_input)
-        else:
-            blocks: list[TextBlock | DataBlock] = list(user_content.content)
-            if actions:
-                # ``user_input`` already carries the action names, their
-                # context and the message text, so only attachments are
-                # added from the raw parts.
-                blocks = [
-                    block for block in blocks if isinstance(block, DataBlock)
-                ]
-                if user_input.strip():
-                    blocks.insert(0, TextBlock(text=user_input))
-            elif not blocks and user_input.strip():
-                # Contexts that only expose ``get_user_input`` (no parts).
-                blocks = [TextBlock(text=user_input)]
-            agent_input = UserMsg(name="user", content=blocks)
-        streaming = bool(parser is not None and parser.supports_streaming)
-  
-
-        buffered = ""
         a2ui_stream = (
             # "continue" keeps the stream alive after a rejected block: a bad
             # DSL block yields an ErrorPart instead of closing the stream and
@@ -1113,14 +862,10 @@ class AgentScopeExecutor(AgentExecutor):
   
         tool_progress: dict[str, dict[str, Any]] = {}
         # Reasoning accumulated server-side, keyed by thinking block id, so
-        # the terminal update can carry a full `details` snapshot.
-        thinking_buff: dict[str, str] = {}   
 
 
         async for event in agent.reply_stream(agent_input,yield_final_msg=True):
             if isinstance(event, TextBlockDeltaEvent):
-                # await emit_agent_message(updater, [Part(text=event.delta)],event.block_id)
-
 
                 if a2ui_stream:
                     parts = to_a2a_parts(a2ui_stream.feed(event.delta),version=A2UI_VERSION)
@@ -1139,13 +884,6 @@ class AgentScopeExecutor(AgentExecutor):
                 ])
             
             elif isinstance(event, ThinkingBlockStartEvent):
-                # await updater.add_artifact(
-                #     parts=[Part(text="",media_type="ui:thinking")],
-                #     artifact_id= event.block_id,
-                #     last_chunk=False,
-                #     append=False
-                # )
-
                await emit_agent_message(
                     updater, 
                     parts=[Part(text="")],
@@ -1153,78 +891,23 @@ class AgentScopeExecutor(AgentExecutor):
                     metadata={"ui.kind":"thinking"}
                     )
 
-        
-                # if is_supports_a2ui:
-                #     await emit_component(
-                #         task,
-                #         updater,
-                #         _stable_surface_id('thinking', task.id,event.block_id),
-                #         _thinking_component("Thinking…", "thinking"),
-                #     )
             elif isinstance(event, ThinkingBlockDeltaEvent):
-                # await updater.add_artifact(
-                #     parts=[Part(text=event.delta,media_type="ui:thinking")],
-                #     artifact_id= event.block_id,
-                #     last_chunk=False,
-                #     append=True
-                # )
                await emit_agent_message(
                     updater, 
                     parts=[Part(text=event.delta)],
                     massage_id=event.block_id,
                     metadata={"ui.kind":"thinking"}
                     )
-
-                # if is_supports_a2ui:
-                #     thinking_buff[event.block_id] = (thinking_buff.get(event.block_id, "") + event.delta)
-                    # Delta only: the client accumulates locally, so the
-                    # payload stays O(chunk) regardless of reasoning length.
-                    # await emit_component(
-                    #     task,
-                    #     updater,
-                    #     _stable_surface_id('thinking', task.id,event.block_id),
-                    #     _thinking_component("Thinking…", "thinking", event.delta),
-                    # )
-
-                # if a2ui_stream:
-                #     parts = to_a2a_parts(a2ui_stream.feed(event.delta),version=A2UI_VERSION)
-                #     for part in parts:
-                #         if part.WhichOneof('content')=='data':
-                #             await emit_agent_message(updater, [part])
-
-                        
+                       
             elif isinstance(event, ThinkingBlockEndEvent):
-                # await updater.add_artifact(
-                #     parts=[Part(text="",media_type="ui:thinking")],
-                #     artifact_id= event.block_id,
-                #     last_chunk=True,
-                #     append=True
-                # )
-
                await emit_agent_message(
                     updater, 
                     parts=[Part(text="")],
                     massage_id=event.block_id,
                     metadata={"ui.kind":"thinking"}
                     )
-               
-                # if is_supports_a2ui:
-                #     # Terminal full snapshot: an explicit `details` restores
-                #     # the reasoning for clients that joined or replayed past
-                #     # any of the deltas above.
-                #     await emit_component(
-                #         task,
-                #         updater,
-                #         _stable_surface_id('thinking', task.id,event.block_id),
-                #         _thinking_component(
-                #             "Thinking Done",
-                #             "done",
-                #             details=thinking_buff.pop(event.block_id, None),
-                #         ),
-                #     )
-                
+                         
             elif isinstance(event, ToolCallStartEvent):
-
                 await emit_agent_message(
                     updater, 
                     parts=[Part(text="")],
@@ -1238,17 +921,7 @@ class AgentScopeExecutor(AgentExecutor):
                     "arguments": "",
                     "result": "",
                 }
-                # if is_supports_a2ui:
-                #     await emit_component(
-                #         task,
-                #         updater,
-                #         _stable_surface_id('tool', task.id,event.tool_call_id),
-                #         _tool_component(
-                #             name = event.tool_call_name,
-                #             status= "pending",
-                #         ),
-                #     )
-                
+           
             elif isinstance(event, ToolCallDeltaEvent):
                 tool_progress[event.tool_call_id]["arguments"] += event.delta
             elif isinstance(event, ToolCallEndEvent):
@@ -1266,26 +939,12 @@ class AgentScopeExecutor(AgentExecutor):
                     metadata={ "ui.kind": "tool_result", "ui.callId": event.tool_call_id}
                     )
 
-
-
-                # if is_supports_a2ui:
-                #     await emit_component(
-                #         task,
-                #         updater,
-                #         _stable_surface_id('tool', task.id,event.tool_call_id),
-                #         _tool_component(
-                #             name= tool_progress[event.tool_call_id]["name"],
-                #             status= "pending",
-                #             arguments = tool_progress[event.tool_call_id]["arguments"],
-                #         ),
-                #     )
             elif isinstance(event, ToolResultStartEvent):
-    
                 await emit_agent_message(
                     updater, 
                     parts=[Part(data=_json_value({
-                            "name": tool_progress[event.tool_call_id]["name"],
-                            "arguments": tool_progress[event.tool_call_id]["arguments"],
+                            "name": event.tool_call_name,
+                            "arguments": "",
                             "result": "",
                             "status": "running"
                              }))
@@ -1300,18 +959,6 @@ class AgentScopeExecutor(AgentExecutor):
                     "result": "",
                     "status_text":""
                 }
-
-                # if is_supports_a2ui:
-                #     await emit_component(
-                #         task,
-                #         updater,
-                #         _stable_surface_id('tool', task.id,event.tool_call_id),
-                #         _tool_component(
-                #             name= event.tool_call_name,
-                #             status= "running",
-                #         ),
-                #     )
-
 
             elif isinstance(event, ToolResultTextDeltaEvent):
                 if event.tool_call_id in tool_progress:
@@ -1343,23 +990,10 @@ class AgentScopeExecutor(AgentExecutor):
                         massage_id=event.tool_call_id,
                         metadata={ "ui.kind": "tool_result", "ui.callId": event.tool_call_id}
                         )
-
-                    # if is_supports_a2ui:
-                    #     await emit_component(
-                    #         task,
-                    #         updater,
-                    #         _stable_surface_id('tool', task.id,event.tool_call_id),
-                    #         _tool_component(
-                    #             name= state["name"],
-                    #             status= state["status"],
-                    #             result= state.get("result"),
-                    #             status_text =  state.get("statusText")
-                    #     ),
-                    # )
-            
+          
             elif isinstance(event, RequireUserConfirmEvent):
                 awaiting_confirmation = True
-                self._set_task_pending_confirm(task, event)
+                _set_task_pending_confirm(task, event)
                 for tool_call in event.tool_calls:
                     tool_progress[tool_call.id] = {
                         "name": tool_call.name,
@@ -1367,24 +1001,21 @@ class AgentScopeExecutor(AgentExecutor):
                         "arguments": tool_call.input,
                         "result": "",
                     }
-                    if is_supports_a2ui:
-                        await emit_component(
-                            task,
-                            updater,
-                            _stable_surface_id('tool', task.id,tool_call.id),
-                            _tool_component(
-                                name= tool_call.name,
-                                status= 'pending',
-                                arguments= tool_call.input,
-                                result= "",
-                            ),
-                        )
-                await emit_confirmation(
-                    task,
-                    updater,
-                    event,
-                    is_supports_a2ui,
-                )
+                    await emit_agent_message(
+                        updater=updater,
+                        parts=[Part(data=_json_value({
+                            "title": f"Approve tool call: {tool_call.name}",
+                            "description": f"Tool arguments:\n{tool_call.input}",
+                            "risk": "info",
+                            "confirmLabel": "Allow",
+                            "cancelLabel": "Reject",
+                        }))],
+                        metadata={"ui.kind": "hitl_request", "ui.callId": tool_call.id},
+                        task_state=TaskState.TASK_STATE_INPUT_REQUIRED,
+                    )
+                     
+
+
             elif isinstance(event,Msg):
                 print(f'{event.model_dump(mode="json")}')
 
@@ -1398,20 +1029,6 @@ class AgentScopeExecutor(AgentExecutor):
             except A2uiError as e:
                 logger.warning("A2UI stream close failed: %s", e)
 
-        if parser is not None and not streaming and buffered:
-            try:
-                parts = parse_content_to_parts(
-                    buffered,
-                    parser,
-                    fallback_text=buffered,
-                )
-            except A2uiError as e:
-                # Fall back to plain text when the model emits invalid DSL
-                # instead of failing the whole task.
-                logger.warning("A2UI parse failed, sending raw text: %s", e)
-                parts = [Part(text=buffered)]
-            if parts:
-                await emit_agent_message(updater, parts)
 
         if not awaiting_confirmation:
             await updater.complete()
@@ -1489,7 +1106,6 @@ def create_fastapi_app(
     return app
 
     
-
 
 async def main() -> None:
     """The main entry point of the server."""
