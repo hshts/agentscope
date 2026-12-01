@@ -62,6 +62,8 @@ from agentscope.event import (
     ConfirmResult,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
+    UserInterruptEvent,
+    ExternalExecutionResultEvent,
     TextBlockDeltaEvent,
     ThinkingBlockStartEvent,
     ThinkingBlockDeltaEvent,
@@ -121,128 +123,16 @@ _AGENT_CATALOG = CatalogConfig.from_path(str(Path(__file__).parent / "a2uiCatalo
 AGENT_CATALOG_ID = _AGENT_CATALOG.catalog.catalog_id
 SUPPORTED_CATALOG_IDS = [_BASIC_CATALOG.catalog_id, AGENT_CATALOG_ID]
 
-_processor = A2uiGenerator(
-    [CatalogConfig(_BASIC_CATALOG), _AGENT_CATALOG],
-).create_processor({A2UI_VERSION: {CATALOG_IDS_KEY: SUPPORTED_CATALOG_IDS}})
-
-# The processor exposes a stateless cached ``parser`` property. A parser
-# holds no state, so reusing it across responses is safe.
-parser = cast(Parser, _processor.parser)
+_a2ui_processor= A2uiGenerator([CatalogConfig(_BASIC_CATALOG), _AGENT_CATALOG],).create_processor({A2UI_VERSION: {CATALOG_IDS_KEY: SUPPORTED_CATALOG_IDS}})
+_a2ui_parser = cast(Parser, _a2ui_processor.parser)
 
 logger = logging.getLogger(__name__)
-
-
-def _core_part(part: Part | types_v03.Part | None) -> Part | None:
-    """Normalize a 1.0 or legacy 0.3 Part to the core 1.0 Part."""
-    if part is None:
-        return None
-    if isinstance(part, types_v03.Part):
-        return to_core_part(part)
-    return part
 
 
 def _json_value(payload: dict[str, Any]) -> struct_pb2.Value:
     """Wrap a JSON-serializable dict into a protobuf ``Value`` (``Part.data``)."""
     return json_format.ParseDict(payload, struct_pb2.Value())
 
-
-
-
-def _part_to_block(part: Part) -> TextBlock | DataBlock | None:
-    """Convert a Part into an AgentScope content block.
-
-    Text Parts become :class:`TextBlock`; raw and URL Parts become
-    :class:`DataBlock`; other data Parts become a JSON :class:`TextBlock`.
-    Empty parts return ``None``.
-    """
-    kind = part.WhichOneof("content")
-    if kind == "text":
-        if part.text:
-            return TextBlock(text=part.text)
-        return None
-    if kind == "raw" and part.raw:
-        return DataBlock(
-            source=Base64Source(
-                data=base64.b64encode(part.raw).decode("ascii"),
-                media_type=part.media_type or "application/octet-stream",
-            ),
-            name=part.filename or None,
-        )
-    if kind == "url" and part.url:
-        return DataBlock(
-            source=URLSource(
-                url=AnyUrl(part.url),
-                media_type=part.media_type or "application/octet-stream",
-            ),
-            name=part.filename or None,
-        )
-    if kind == "data":
-        payload = json_format.MessageToDict(part.data)
-        if payload in (None, "", [], {}):
-            return None
-        return TextBlock(text=json.dumps(payload, ensure_ascii=False))
-    return None
-
-
-@dataclass
-class _UserContent:
-    """User content blocks plus the A2UI actions carried by a message."""
-
-    content: list[TextBlock | DataBlock]
-    a2ui_actions: list[dict[str, Any]]
-    hitl_decision: dict[str, Any] | None = None
-
-
-def _extract_user_content(
-    context_or_message: RequestContext | Message,
-) -> _UserContent:
-    """Convert every Part of an A2A user message into ``UserMsg`` content.
-
-    Text Parts become :class:`TextBlock`; raw and URL Parts become
-    :class:`DataBlock`; other data Parts become a JSON :class:`TextBlock`.
-    A2UI DataParts are renderer control payloads: their actions are reported
-    in ``actions`` instead of being passed to the agent as content.
-    """
-    message = _a2a_message(context_or_message)
-    content: list[TextBlock | DataBlock] = []
-    actions: list[dict[str, Any]] = []
-    hitl_decision: dict[str, Any] | None = None
-    if message is None:
-        return _UserContent(
-            content=content,
-            a2ui_actions=actions,
-            hitl_decision=hitl_decision,
-        )
-
-    for raw_part in message.parts:
-        part = _core_part(raw_part)
-        if part is None:
-            continue
-        kind = part.WhichOneof("content")
-        if kind in ("text", "raw", "url"):
-            block = _part_to_block(part)
-            if block is not None:
-                content.append(block)
-        elif kind == "data":
-            data = get_a2ui_data(part)
-            if data is not None:
-                actions.append(data)
-                continue
-            if (json_format.MessageToDict(part.metadata).get("ui.kind")== "hitl_decision"):
-                hitl_decision = (
-                    data
-                    if data is not None
-                    else json_format.MessageToDict(part.data)
-                )
-                continue
-            block = _part_to_block(part)
-            if block is not None:
-                content.append(block)
-    return _UserContent(
-        content=content,
-        a2ui_actions=actions,
-        hitl_decision=hitl_decision,
-    )
 
 def _create_agent_card(base_url: str) -> AgentCard:
     """Build the public AgentCard, including A2UI 1.0 extension support."""
@@ -304,7 +194,7 @@ async def _build_agent(
                     "Do not submit forms or perform consequential actions "
                     "without the user's explicit approval."
                 ),
-                _processor.prompt_snippet,
+                _a2ui_processor.prompt_snippet,
             ]),
             model=DeepSeekChatModel(
                 credential=DeepSeekCredential(
@@ -326,48 +216,47 @@ async def _build_agent(
     return agent
 
 
-def _a2a_message(
+
+
+def _part_to_block(part: Part) -> TextBlock | DataBlock | None:
+    """Convert a Part into an AgentScope content block.
+
+    Text Parts become :class:`TextBlock`; raw and URL Parts become
+    :class:`DataBlock`; other data Parts become a JSON :class:`TextBlock`.
+    Empty parts return ``None``.
+    """
+    kind = part.WhichOneof("content")
+    if kind == "text" and part.text:
+        return TextBlock(text=part.text)
+    if kind == "raw" and part.raw:
+        return DataBlock(
+            source=Base64Source(
+                data=base64.b64encode(part.raw).decode("ascii"),
+                media_type=part.media_type or "application/octet-stream",
+            ),
+            name=part.filename or None,
+        )
+    if kind == "url" and part.url:
+        return DataBlock(
+            source=URLSource(
+                url=AnyUrl(part.url),
+                media_type=part.media_type or "application/octet-stream",
+            ),
+            name=part.filename or None,
+        )
+    if kind == "data":
+        payload = json_format.MessageToDict(part.data)
+        if payload in (None, "", [], {}):
+            return None
+        return TextBlock(text=json.dumps(payload, ensure_ascii=False))
+    return None
+
+
+
+def _a2a_to_agent_input(
     context_or_message: RequestContext | Message,
-) -> Message | None:
-    """Return the A2A message behind a request context, or the message."""
-    if isinstance(context_or_message, Message):
-        return context_or_message
-    return context_or_message.message
-
-
-# def _renderer_is_supports_a2ui(
-#     context_or_message: RequestContext | Message,
-# ) -> bool:
-#     """Use A2UI only when the renderer negotiates the extension or the catalog."""
-#     if isinstance(context_or_message, RequestContext) and (
-#         A2UI_EXTENSION_URI
-#         in (context_or_message.requested_extensions or [])
-#     ):
-#         return True
-
-#     try:
-#         capabilities = renderer_capabilities_from_message(
-#             _a2a_message(context_or_message),
-#             A2UI_VERSION,
-#         )
-#     except A2uiError:
-#         return False
-#     if capabilities is None:
-#         return False
-#     version_capabilities = capabilities.get(A2UI_VERSION, {})
-#     supported = (
-#         version_capabilities.get(CATALOG_IDS_KEY, [])
-#         if isinstance(version_capabilities, dict)
-#         else []
-#     )
-#     return AGENT_CATALOG_ID in supported
-
-
-
-def _contents_to_userMsg(
-    context: RequestContext,
     task: Task,
-) -> Msg | UserConfirmResultEvent:
+) -> Msg | UserConfirmResultEvent | UserConfirmResultEvent| UserInterruptEvent | ExternalExecutionResultEvent:
     """Convert an A2A user turn into the input the agent consumes.
 
     A2UI actions and native ``hitl_decision`` replies resolve against any
@@ -377,15 +266,38 @@ def _contents_to_userMsg(
     text and attachments, with renderer input described as text so the agent
     still sees it.
     """
-    user_input = context.get_user_input()
-    user_content = _extract_user_content(context)
-    actions = user_content.a2ui_actions
-    hitl_decision = user_content.hitl_decision
+    message = context_or_message if isinstance(context_or_message, Message) else context_or_message.message
+    content: list[TextBlock | DataBlock] = []
+    a2ui_actions: list[dict[str, Any]] = []
+    hitl_decision: dict[str, Any] | None = None
+
+    if message is not None:
+        for part in message.parts:
+            if part is None:
+                continue
+            kind = part.WhichOneof("content")
+            if kind in ("text", "raw", "url"):
+                block = _part_to_block(part)
+                if block is not None:
+                    content.append(block)
+            elif kind == "data":
+                data = get_a2ui_data(part)
+                if data is not None:
+                    a2ui_actions.append(data)
+                    continue
+                if (json_format.MessageToDict(part.metadata).get("ui.kind")== "hitl_decision"):
+                    hitl_decision = json_format.MessageToDict(part.data)
+                    continue
+                block = _part_to_block(part)
+                if block is not None:
+                    content.append(block) 
+
+
     pending_confirmation = _get_task_pending_confirm(task)
 
     # A native HITL reply (`ui.kind = hitl_decision`) decides every parked
     # tool call in one go and resumes the agent's suspended reply.
-    if pending_confirmation is not None and hitl_decision is not None:
+    if hitl_decision is not None and pending_confirmation is not None:
         confirm_results = [
             ConfirmResult(
                 confirmed=bool(hitl_decision.get("approved", False)),
@@ -402,18 +314,15 @@ def _contents_to_userMsg(
 
     # A normal user turn: text plus attachments; renderer input is folded in
     # as text (attachments only are kept from the raw parts).
-    blocks: list[TextBlock | DataBlock] = list(user_content.content)
-    if actions is not None:
+    blocks: list[TextBlock | DataBlock] = list(content)
+    if a2ui_actions is not None:
         lines = [
             f'A2UI action "{action["name"]}" with context '
             f"{json.dumps(action['context'], ensure_ascii=False)}"
-            for action in actions
+            for action in a2ui_actions
         ]
 
         blocks.insert(0, TextBlock(text="\n".join(lines)))
-    if not blocks and user_input.strip():
-        # Contexts that only expose ``get_user_input`` (no parts).
-        blocks = [TextBlock(text=user_input)]
     return UserMsg(name="user", content=blocks)
 
 
@@ -497,7 +406,6 @@ class AgentScopeExecutor(AgentExecutor):
         self._agents: dict[str, Agent] = {}
 
 
- 
 
     async def execute(
         self,
@@ -517,7 +425,6 @@ class AgentScopeExecutor(AgentExecutor):
             agent = await _build_agent(self._api_key,self._model)
             self._agents[context_id] = agent
 
-        awaiting_confirmation = False
         task = context.current_task
         if task is None:
             task = Task(id=task_id,context_id=context_id, status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),)
@@ -526,14 +433,9 @@ class AgentScopeExecutor(AgentExecutor):
         updater = TaskUpdater(event_queue, task_id, context_id)
         await updater.start_work()
 
-        agent_input = _contents_to_userMsg(context, task)
-
-        a2ui_stream = (
-            parser.open_stream(after_rejected_block="continue")
-            if parser is not None
-            else None
-        )
-  
+        agent_input = _a2a_to_agent_input(context, task)
+        a2ui_stream = _a2ui_parser.open_stream(after_rejected_block="continue") if _a2ui_parser is not None else None
+          
         tool_progress: dict[str, dict[str, Any]] = {}
         # Reasoning accumulated server-side, keyed by thinking block id, so
 
@@ -549,7 +451,6 @@ class AgentScopeExecutor(AgentExecutor):
                     for part in parts:
                         if part.WhichOneof('content')=='data':
                             await emit_agent_message(updater, [part])
-
 
             elif isinstance(event, DataBlockDeltaEvent):
                 await emit_agent_message(updater, [
@@ -669,7 +570,6 @@ class AgentScopeExecutor(AgentExecutor):
                         )
           
             elif isinstance(event, RequireUserConfirmEvent):
-                awaiting_confirmation = True
                 _set_task_pending_confirm(task, event)
                 for tool_call in event.tool_calls:
                     tool_progress[tool_call.id] = {
@@ -681,6 +581,7 @@ class AgentScopeExecutor(AgentExecutor):
                     await emit_agent_message(
                         updater=updater,
                         parts=[Part(data=_json_value({
+                            "tool_call_id": tool_call.id,
                             "title": f"Approve tool call: {tool_call.name}",
                             "description": f"Tool arguments:\n{tool_call.input}",
                             "risk": "info",
@@ -691,12 +592,10 @@ class AgentScopeExecutor(AgentExecutor):
                         task_state=TaskState.TASK_STATE_INPUT_REQUIRED,
                     )
                      
-
-
             elif isinstance(event,Msg):
                 print(f'{event.model_dump(mode="json")}')
 
-        if a2ui_stream is not None and not awaiting_confirmation:
+        if a2ui_stream is not None :
             # The stream holds back text that might start a tag; close it to
             # get the final parts of the reply.
             try:
@@ -706,9 +605,8 @@ class AgentScopeExecutor(AgentExecutor):
             except A2uiError as e:
                 logger.warning("A2UI stream close failed: %s", e)
 
-
-        if not awaiting_confirmation:
-            await updater.complete()
+   
+        await updater.complete()
 
 
 
