@@ -534,8 +534,6 @@ class AgentScopeExecutor(AgentExecutor):
                     updater, 
                     parts=[Part(data=_json_value({
                             "name": event.tool_call_name,
-                            "arguments": "",
-                            "result": "",
                             "status": "running"
                              }))
                         ],
