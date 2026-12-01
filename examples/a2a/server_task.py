@@ -333,14 +333,21 @@ async def emit_agent_message(
     massage_id: str | None = None,
     metadata: dict[str, Any] | None =None,
     task_state:TaskState =TaskState.TASK_STATE_WORKING,
+    task_metadata: dict[str, Any] | None = None,
 ) -> None:
-    """Send agent output as an A2A Message on a working status update."""
+    """Send agent output as an A2A Message on a status update.
+
+    ``metadata`` is attached to the message itself; ``task_metadata`` is
+    attached to the status-update event and merged into the persisted
+    task's metadata by the SDK.
+    """
     message = updater.new_agent_message(list(parts),metadata=metadata)
     message.extensions.append(A2UI_EXTENSION_URI)
     message.message_id = massage_id if massage_id else  message.message_id
     await updater.update_status(
         state=task_state,
         message=message,
+        metadata=task_metadata,
     )
 
 
@@ -370,23 +377,27 @@ def _get_task_pending_confirm(
 def _set_task_pending_confirm(
         task: Task,
         confirmation: RequireUserConfirmEvent | None,
-    ) -> None:
-        """Persist (or clear) the parked confirmation on the task metadata."""
+    ) -> dict[str, Any] | None:
+        """Persist (or clear) the parked confirmation on the task metadata.
+
+        Returns the JSON payload written, so the caller can also carry it on
+        the next status-update event: the SDK replaces the in-memory task
+        object with copies while processing status updates, so a bare
+        metadata mutation is lost — only event metadata survives across
+        requests.
+        """
         if confirmation is None:
             _update_task_metadata(task, {PENDING_CONFIRM_KEY: None})
-            return
-        _update_task_metadata(
-            task,
-            {
-                PENDING_CONFIRM_KEY: {
-                    "reply_id": confirmation.reply_id,
-                    "tool_calls": [
-                        tool_call.model_dump(mode="json")
-                        for tool_call in confirmation.tool_calls
-                    ],
-                },
-            },
-        )
+            return None
+        payload = {
+            "reply_id": confirmation.reply_id,
+            "tool_calls": [
+                tool_call.model_dump(mode="json")
+                for tool_call in confirmation.tool_calls
+            ],
+        }
+        _update_task_metadata(task, {PENDING_CONFIRM_KEY: payload})
+        return payload
 
 
 class AgentScopeExecutor(AgentExecutor):
@@ -437,6 +448,7 @@ class AgentScopeExecutor(AgentExecutor):
         a2ui_stream = _a2ui_parser.open_stream(after_rejected_block="continue") if _a2ui_parser is not None else None
           
         tool_progress: dict[str, dict[str, Any]] = {}
+        awaiting_confirmation = False
         # Reasoning accumulated server-side, keyed by thinking block id, so
 
 
@@ -570,7 +582,8 @@ class AgentScopeExecutor(AgentExecutor):
                         )
           
             elif isinstance(event, RequireUserConfirmEvent):
-                _set_task_pending_confirm(task, event)
+                awaiting_confirmation = True
+                confirm_payload = _set_task_pending_confirm(task, event)
                 for tool_call in event.tool_calls:
                     tool_progress[tool_call.id] = {
                         "name": tool_call.name,
@@ -590,12 +603,13 @@ class AgentScopeExecutor(AgentExecutor):
                         }))],
                         metadata={"ui.kind": "hitl_request", "ui.callId": tool_call.id},
                         task_state=TaskState.TASK_STATE_INPUT_REQUIRED,
+                        task_metadata={PENDING_CONFIRM_KEY: confirm_payload},
                     )
                      
             elif isinstance(event,Msg):
                 print(f'{event.model_dump(mode="json")}')
 
-        if a2ui_stream is not None :
+        if a2ui_stream is not None and not _get_task_pending_confirm(task) :
             # The stream holds back text that might start a tag; close it to
             # get the final parts of the reply.
             try:
@@ -605,8 +619,8 @@ class AgentScopeExecutor(AgentExecutor):
             except A2uiError as e:
                 logger.warning("A2UI stream close failed: %s", e)
 
-   
-        await updater.complete()
+        if not _get_task_pending_confirm(task):
+            await updater.complete()
 
 
 

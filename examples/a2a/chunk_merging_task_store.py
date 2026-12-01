@@ -194,18 +194,16 @@ class ChunkMergingTaskStore(InMemoryTaskStore):
     ) -> None:
         """Write a single task to the underlying store, dropping its timer.
 
-        When the task is still pending the pending object is flushed instead:
-        it already carries every chunk merged so far, while the ``task``
-        passed in by the SDK may share protobuf sub-messages with an earlier
-        pending snapshot, which re-merging would double-append.
+        The incoming ``task`` is always the freshest snapshot: ``save`` has
+        already merged its chunks, and it carries the latest state and any
+        metadata from the event (e.g. a parked HITL confirmation). It
+        supersedes the debounced ``_pending`` snapshot, which may hold an
+        older ``working`` state and missing metadata, so flushing that
+        instead would resurrect the old state and drop the metadata.
         """
-        pending = self._pending.pop(task.id, None)
-        context = self._pending_context.pop(task.id, context)
+        self._pending.pop(task.id, None)
+        self._pending_context.pop(task.id, context)
         self._cancel_timer(task.id)
-        if pending is not None:
-            ChunkMergingTaskStore._merge_task(pending)
-            await super().save(pending, context)
-            return
         await super().save(task, context)
 
     def _cancel_timer(self, task_id: str) -> None:
