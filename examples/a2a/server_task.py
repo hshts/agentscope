@@ -196,14 +196,14 @@ async def _build_agent(
                 ),
                 _a2ui_processor.prompt_snippet,
             ]),
-            model=DeepSeekChatModel(
-                credential=DeepSeekCredential(
+            model=VolcengineChatModel(
+                credential=VolcengineCredential(
                     api_key=SecretStr(api_key),
-                    # base_url= "https://ark.cn-beijing.volces.com/api/coding/v3",
+                    base_url= "https://ark.cn-beijing.volces.com/api/plan/v3",
                 ),
                 model=model,
                 stream=True,
-                parameters= DeepSeekChatModel.Parameters(thinking_enable=True),
+                parameters= VolcengineChatModel.Parameters(thinking_enable=True),
             ),
  
  
@@ -317,8 +317,8 @@ def _a2a_to_agent_input(
     blocks: list[TextBlock | DataBlock] = list(content)
     if a2ui_actions is not None:
         lines = [
-            f'A2UI action "{action["name"]}" with context '
-            f"{json.dumps(action['context'], ensure_ascii=False)}"
+            f'A2UI action with content:'
+            f"{json.dumps(action['action'], ensure_ascii=False)}"
             for action in a2ui_actions
         ]
 
@@ -695,7 +695,7 @@ def create_fastapi_app(
 async def main() -> None:
     """The main entry point of the server."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="deepseek-flash")
+    parser.add_argument("--model", default="ark-code-latest")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9999)
     parser.add_argument(
@@ -710,7 +710,7 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    api_key = os.environ.get("ARK_API_KEY")
     if not api_key: 
         raise RuntimeError(
             "Set the DEEPSEEK_API_KEY environment variable before running "
