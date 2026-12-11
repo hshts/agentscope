@@ -177,6 +177,29 @@
       ]
     }
   },
+  "functions": {
+    "getScreenResolution": {
+      "type": "object",
+      "description": "Returns the current Flutter view resolution in physical pixels.",
+      "returnType": "object",
+      "allowedCallers": "agentOnly",
+      "properties": {
+        "@call": {
+          "const": "getScreenResolution"
+        },
+        "args": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ],
+      "additionalProperties": false
+    }
+  },
   "$defs": {
     "anyComponent": {
       "oneOf": [
@@ -195,7 +218,11 @@
       }
     },
     "anyFunction": {
-      "not": {}
+      "oneOf": [
+        {
+          "$ref": "#/functions/getScreenResolution"
+        }
+      ]
     }
   }
 }

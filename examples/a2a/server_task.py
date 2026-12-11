@@ -7,11 +7,12 @@ parts, and any ``<a2ui-json>`` block the model emits is parsed with the
 ``a2ui`` SDK and sent as an A2UI 1.0 DataPart. Agent activity (thinking,
 tool calls, human confirmation) is also published as message parts using the
 custom-catalog surfaces. Human confirmation pauses the A2A Task in
-``input-required`` until the renderer sends an A2UI action. Each A2A
+``input-required`` until the renderer sends an A2UI action; renderer function
+calls pause it until the renderer sends the function response. Each A2A
 ``context_id`` gets its own AgentScope agent. Run with::
 
-    export DEEPSAKE_API_KEY=...
-    python server.py [--model deepsake-flash] [--port 9999]
+    export DEEPSEEK_API_KEY=...
+    python server_task.py [--model deepseek-flash] [--port 9999]
 """
 import argparse
 import asyncio
@@ -194,16 +195,21 @@ async def _build_agent(
                     "Do not submit forms or perform consequential actions "
                     "without the user's explicit approval."
                 ),
+                (
+                    "When the user asks for the screen resolution, call "
+                    "getScreenResolution() and answer using the renderer's "
+                    "returned physical-pixel dimensions."
+                ),
                 _a2ui_processor.prompt_snippet,
             ]),
-            model=VolcengineChatModel(
-                credential=VolcengineCredential(
+            model=DeepSeekChatModel(
+                credential=DeepSeekCredential(
                     api_key=SecretStr(api_key),
-                    base_url= "https://ark.cn-beijing.volces.com/api/plan/v3",
+                    # base_url= "https://ark.cn-beijing.volces.com/api/plan/v3",
                 ),
                 model=model,
                 stream=True,
-                parameters= VolcengineChatModel.Parameters(thinking_enable=True),
+                # parameters= VolcengineChatModel.Parameters(thinking_enable=True),
             ),
  
  
@@ -283,8 +289,20 @@ def _a2a_to_agent_input(
             elif kind == "data":
                 data = get_a2ui_data(part)
                 if data is not None:
-                    a2ui_actions.append(data)
-                    continue
+                    renderer_response = data.get("rendererFunctionResponse")
+                    if isinstance(renderer_response, dict):
+                        content.append(
+                            TextBlock(
+                                text=(
+                                    "Renderer function response: "
+                                    f"{json.dumps(renderer_response, ensure_ascii=False)}"
+                                )
+                            )
+                        )
+                        continue
+                    if isinstance(data.get("action"), dict):
+                        a2ui_actions.append(data)
+                        continue
                 if (json_format.MessageToDict(part.metadata).get("ui.kind")== "hitl_decision"):
                     hitl_decision = json_format.MessageToDict(part.data)
                     continue
@@ -315,7 +333,7 @@ def _a2a_to_agent_input(
     # A normal user turn: text plus attachments; renderer input is folded in
     # as text (attachments only are kept from the raw parts).
     blocks: list[TextBlock | DataBlock] = list(content)
-    if a2ui_actions is not None:
+    if a2ui_actions:
         lines = [
             f'A2UI action with content:'
             f"{json.dumps(action['action'], ensure_ascii=False)}"
@@ -449,6 +467,7 @@ class AgentScopeExecutor(AgentExecutor):
           
         tool_progress: dict[str, dict[str, Any]] = {}
         awaiting_confirmation = False
+        awaiting_renderer_function = False
         # Reasoning accumulated server-side, keyed by thinking block id, so
 
 
@@ -462,7 +481,18 @@ class AgentScopeExecutor(AgentExecutor):
                     parts = to_a2a_parts(a2ui_stream.feed(event.delta),version=A2UI_VERSION)
                     for part in parts:
                         if part.WhichOneof('content')=='data':
+                            data = get_a2ui_data(part)
+                            if data is not None and "callRendererFunction" in data:
+                                awaiting_renderer_function = True
+                                await emit_agent_message(
+                                    updater,
+                                    [part],
+                                    task_state=TaskState.TASK_STATE_WORKING,
+                                )
+                                break
                             await emit_agent_message(updater, [part])
+                    if awaiting_renderer_function:
+                        break
 
             elif isinstance(event, DataBlockDeltaEvent):
                 await emit_agent_message(updater, [
@@ -607,17 +637,31 @@ class AgentScopeExecutor(AgentExecutor):
             elif isinstance(event,Msg):
                 print(f'{event.model_dump(mode="json")}')
 
-        if a2ui_stream is not None and not _get_task_pending_confirm(task) :
+        if (
+            a2ui_stream is not None
+            and not _get_task_pending_confirm(task)
+            and not awaiting_renderer_function
+        ):
             # The stream holds back text that might start a tag; close it to
             # get the final parts of the reply.
             try:
                 parts = to_a2a_parts(a2ui_stream.close(),A2UI_VERSION)
                 if parts:
-                    await emit_agent_message(updater, parts)
+                    has_renderer_call = any(
+                        (data := get_a2ui_data(part)) is not None
+                        and "callRendererFunction" in data
+                        for part in parts
+                    )
+                    awaiting_renderer_function = has_renderer_call
+                    await emit_agent_message(
+                        updater,
+                        parts,
+                        task_state=TaskState.TASK_STATE_WORKING,
+                    )
             except A2uiError as e:
                 logger.warning("A2UI stream close failed: %s", e)
 
-        if not _get_task_pending_confirm(task):
+        if not _get_task_pending_confirm(task) and not awaiting_renderer_function:
             await updater.complete()
 
 
@@ -695,7 +739,7 @@ def create_fastapi_app(
 async def main() -> None:
     """The main entry point of the server."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="ark-code-latest")
+    parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9999)
     parser.add_argument(
@@ -710,7 +754,7 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
-    api_key = os.environ.get("ARK_API_KEY")
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key: 
         raise RuntimeError(
             "Set the DEEPSEEK_API_KEY environment variable before running "
