@@ -457,6 +457,12 @@ class AgentScopeExecutor(AgentExecutor):
         task = context.current_task
         if task is None:
             task = Task(id=task_id,context_id=context_id, status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),)
+            # Persist the user's first turn in the task history, mirroring the
+            # SDK's TaskManager initial_message handling.
+            if context.message is not None:
+                user_message = Message()
+                user_message.CopyFrom(context.message)
+                task.history.append(user_message)
             await event_queue.enqueue_event(task)
 
         updater = TaskUpdater(event_queue, task_id, context_id)
@@ -493,6 +499,14 @@ class AgentScopeExecutor(AgentExecutor):
                             await emit_agent_message(updater, [part])
                     if awaiting_renderer_function:
                         break
+
+
+                await emit_agent_message(
+                    updater, 
+                    parts=[Part(text=event.delta)],
+                    massage_id=event.block_id,
+                    # metadata={"ui.kind":"thinking"}
+                    )
 
             elif isinstance(event, DataBlockDeltaEvent):
                 await emit_agent_message(updater, [
@@ -556,7 +570,7 @@ class AgentScopeExecutor(AgentExecutor):
                              }))
                           ],
                     massage_id=event.tool_call_id,
-                    metadata={ "ui.kind": "tool_result", "ui.callId": event.tool_call_id}
+                    metadata={ "ui.kind": "tool_call", "ui.callId": event.tool_call_id}
                     )
 
             elif isinstance(event, ToolResultStartEvent):
@@ -736,11 +750,41 @@ def create_fastapi_app(
 
     
 
-async def main() -> None:
+def create_app() -> FastAPI:
+    """Build the FastAPI app from environment variables.
+
+    Uvicorn's reload workers import this factory in a fresh process, so the
+    configuration is passed via environment variables set in ``main``.
+    """
+    host = os.environ.get("A2A_HOST", "0.0.0.0")
+    port = os.environ.get("A2A_PORT", "9999")
+    model = os.environ.get("A2A_MODEL", "deepseek-flash")
+    cors_origins = [
+        origin
+        for origin in os.environ.get("A2A_CORS_ORIGINS", "").split(",")
+        if origin
+    ] or None
+
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "Set the DEEPSEEK_API_KEY environment variable before running "
+            "this demo.",
+        )
+
+    return create_fastapi_app(
+        base_url=f"http://{host}:{port}",
+        model=model,
+        api_key=api_key,
+        cors_origins=cors_origins,
+    )
+
+
+def main() -> None:
     """The main entry point of the server."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="deepseek-flash")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9999)
     parser.add_argument(
         "--cors-origin",
@@ -754,25 +798,21 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key: 
-        raise RuntimeError(
-            "Set the DEEPSEEK_API_KEY environment variable before running "
-            "this demo.",
-        )
+    os.environ["A2A_HOST"] = args.host
+    os.environ["A2A_PORT"] = str(args.port)
+    os.environ["A2A_MODEL"] = args.model
+    os.environ["A2A_CORS_ORIGINS"] = ",".join(args.cors_origins or [])
 
-    fast_app = create_fastapi_app(
-        base_url=f"http://{args.host}:{args.port}",
-        model=args.model,
-        api_key=api_key,
-        cors_origins=args.cors_origins,
+    uvicorn.run(
+        "server_task:create_app",
+        factory=True,
+        host=args.host,
+        port=args.port,
+        log_level="debug",
+        reload=True,
+        reload_dirs=[str(Path(__file__).resolve().parent)],
     )
 
 
-    await uvicorn.Server(
-        uvicorn.Config(fast_app, host=args.host, port=args.port),
-    ).serve()
-
-
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
