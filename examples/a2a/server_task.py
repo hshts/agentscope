@@ -24,8 +24,10 @@ import uuid
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from mimetypes import guess_type
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import unquote, urlparse
 
 from google.protobuf import json_format, struct_pb2
 from pydantic import AnyUrl, SecretStr
@@ -92,6 +94,7 @@ from agentscope.message import (
     URLSource,
     UserMsg,
 )
+from agentscope.skill import LocalSkillLoader
 from agentscope.tool import Bash, Edit, Glob, Read, Toolkit, Write
 
 from chunk_merging_task_store import ChunkMergingTaskStore
@@ -148,7 +151,7 @@ def _create_agent_card(base_url: str) -> AgentCard:
             AgentInterface(
                 url=base_url,
                 protocol_binding="JSONRPC",
-                protocol_version="1.0",
+                protocol_version="2.0",
             ),
         ],
         capabilities=AgentCapabilities(
@@ -172,7 +175,11 @@ async def _build_agent(
         model :str
         ) -> Agent:
     """Build an agent with local tools and an isolated Playwright MCP."""
-    workdir = str(Path.cwd().resolve())
+    workspace = Path.cwd().resolve() / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    workdir = str(workspace)
+    skills_dir = workspace / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
     try:
         toolkit = Toolkit(
             tools=[
@@ -181,6 +188,12 @@ async def _build_agent(
                 Write(),
                 Edit(),
                 Glob(),
+            ],
+            skills_or_loaders=[
+                LocalSkillLoader(
+                    directory=str(skills_dir),
+                    scan_subdir=True,
+                ),
             ],
         )
         agent = Agent(
@@ -196,6 +209,9 @@ async def _build_agent(
                     "without the user's explicit approval."
                 ),
                 (
+                    "At last check whether there is artifact agent generated or revised, if so, send to render"
+                ),
+                (
                     "When the user asks for the screen resolution, call "
                     "getScreenResolution() and answer using the renderer's "
                     "returned physical-pixel dimensions."
@@ -209,7 +225,7 @@ async def _build_agent(
                 ),
                 model=model,
                 stream=True,
-                # parameters= VolcengineChatModel.Parameters(thinking_enable=True),
+                parameters= DeepSeekChatModel.Parameters(thinking_enable=True),
             ),
  
  
@@ -345,6 +361,70 @@ def _a2a_to_agent_input(
 
 
 
+def _local_image_data_url(url: str) -> str | None:
+    """Return a ``data:`` URL for a local image reference, or ``None``."""
+    if url.startswith(("http://", "https://", "data:")):
+        return None
+    if url.startswith("file://"):
+        path = os.path.expanduser(unquote(urlparse(url).path))
+    elif "://" not in url:
+        path = os.path.expanduser(url)
+    else:
+        return None
+    if not os.path.isfile(path):
+        return None
+    mime_type, _ = guess_type(path)
+    if not mime_type or not mime_type.startswith("image/"):
+        return None
+    try:
+        with open(path, "rb") as file:
+            encoded = base64.b64encode(file.read()).decode("ascii")
+    except OSError:
+        return None
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _inline_local_images(value: Any) -> bool:
+    """Rewrite local image ``url`` values in an A2UI payload to data URLs."""
+    changed = False
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "url" and isinstance(item, str):
+                replacement = _local_image_data_url(item)
+                if replacement is not None:
+                    value[key] = replacement
+                    changed = True
+            elif _inline_local_images(item):
+                changed = True
+    elif isinstance(value, list):
+        for item in value:
+            if _inline_local_images(item):
+                changed = True
+    return changed
+
+
+def _inline_a2ui_part_images(part: Part) -> Part:
+    """Inline local image references carried by an A2UI data part.
+
+    The renderer only loads ``http(s)`` and ``data:`` image URLs, so a
+    ``file://`` URL produced by the agent (e.g. an Image component pointing
+    at a local file) would render as a broken image.
+    """
+    if part.WhichOneof("content") != "data":
+        return part
+    metadata = json_format.MessageToDict(part.metadata)
+    if (
+        part.media_type != A2UI_MIME_TYPE
+        and metadata.get("mimeType") != A2UI_MIME_TYPE
+    ):
+        return part
+    payload = json_format.MessageToDict(part.data)
+    if not _inline_local_images(payload):
+        return part
+    part.data.CopyFrom(json_format.ParseDict(payload, struct_pb2.Value()))
+    return part
+
+
 async def emit_agent_message(
     updater: TaskUpdater,
     parts: Sequence[Part],
@@ -359,7 +439,10 @@ async def emit_agent_message(
     attached to the status-update event and merged into the persisted
     task's metadata by the SDK.
     """
-    message = updater.new_agent_message(list(parts),metadata=metadata)
+    message = updater.new_agent_message(
+        [_inline_a2ui_part_images(part) for part in parts],
+        metadata=metadata,
+    )
     message.extensions.append(A2UI_EXTENSION_URI)
     message.message_id = massage_id if massage_id else  message.message_id
     await updater.update_status(
@@ -509,13 +592,17 @@ class AgentScopeExecutor(AgentExecutor):
                     )
 
             elif isinstance(event, DataBlockDeltaEvent):
-                await emit_agent_message(updater, [
-                    Part(
-                        data=_json_value(event.model_dump(mode="json")),
-                        metadata={"mimeType": event.media_type},
-                        media_type=event.media_type,
-                    )
-                ])
+                await updater.add_artifact(
+                    parts=[
+                        Part(
+                            data=_json_value(event.model_dump(mode="json")),
+                            metadata={"mimeType": event.media_type},
+                            media_type=event.media_type,
+                        )
+                    ],
+                    artifact_id=event.block_id,
+                    append=True,
+                )
             
             elif isinstance(event, ThinkingBlockStartEvent):
                await emit_agent_message(
