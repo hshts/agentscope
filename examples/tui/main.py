@@ -11,6 +11,7 @@ import os
 
 from agentscope.agent import Agent
 from agentscope.credential import DashScopeCredential
+from agentscope.middleware import PresentArtifactMiddleware
 from agentscope.model import DashScopeChatModel
 from agentscope.tool import AskUser, Toolkit
 from agentscope.tui import launch_tui
@@ -47,6 +48,9 @@ async def main() -> None:
                 tools=[AskUser(), *(await workspace.list_tools())],
                 skills_or_loaders=await workspace.list_skills(),
             ),
+            middlewares=[
+                PresentArtifactMiddleware(workspace=workspace),
+            ],
             offloader=workspace,
         )
         await launch_tui(agent)

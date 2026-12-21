@@ -49,7 +49,11 @@ from ..middleware import (
     ToolOffloadMiddleware,
     TeamMemberLoopMiddleware,
 )
-from ...middleware import TTSMiddleware, RAGMiddleware
+from ...middleware import (
+    PresentArtifactMiddleware,
+    RAGMiddleware,
+    TTSMiddleware,
+)
 from ...rag import KnowledgeBase
 from ...sop import SOPPhase
 from .._types import (
@@ -981,11 +985,30 @@ class ChatService:
                 # dispatcher (any process) wakes an idle session — no
                 # in-process retrigger plumbing is needed here.
                 # -------------------------------------------------------------
+                workspace_backend = None
+                get_backend = getattr(workspace, "get_backend", None)
+                if callable(get_backend):
+                    try:
+                        candidate = get_backend()
+                        if inspect.isawaitable(candidate):
+                            close = getattr(candidate, "close", None)
+                            if callable(close):
+                                close()
+                        else:
+                            workspace_backend = candidate
+                    except Exception:  # pylint: disable=broad-except
+                        workspace_backend = None
+
                 middlewares: list = [
                     InboxMiddleware(self._message_bus),
                     StateChangeMiddleware(
                         message_bus=self._message_bus,
                         session_id=session_id,
+                    ),
+                    PresentArtifactMiddleware(
+                        workspace_dir=getattr(workspace, "workdir", None),
+                        backend=workspace_backend,
+                        agent_id=agent_id,
                     ),
                     ToolOffloadMiddleware(
                         bg_manager=self._background_task_manager,

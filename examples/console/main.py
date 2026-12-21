@@ -20,7 +20,10 @@ import os
 from agentscope.agent import Agent
 from agentscope.console import launch_console
 from agentscope.credential import DashScopeCredential
-from agentscope.middleware import AgenticMemoryMiddleware
+from agentscope.middleware import (
+    AgenticMemoryMiddleware,
+    PresentArtifactMiddleware,
+)
 from agentscope.model import DashScopeChatModel
 from agentscope.tool import Toolkit
 from agentscope.workspace import LocalWorkspace
@@ -76,6 +79,7 @@ async def main() -> None:
                     workdir=workspace.workdir,
                     backend=workspace.get_backend(),
                 ),
+                PresentArtifactMiddleware(workspace=workspace),
             ],
             # Offload compressed context and oversized tool results
             # into the workspace

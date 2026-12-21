@@ -89,6 +89,7 @@ from agentscope.message import (
     URLSource,
     UserMsg,
 )
+from agentscope.middleware import PresentArtifactMiddleware
 from agentscope.tool import Bash, Edit, Glob, Read, Toolkit, Write
 
 from a2ui.constants import A2UI_ACTIONS_KEY, A2UI_CLIENT_CAPABILITIES_KEY
@@ -371,6 +372,9 @@ async def _build_agent(
  
  
             toolkit=toolkit,
+            middlewares=[
+                PresentArtifactMiddleware(workspace_dir=workdir),
+            ],
   
         )
     except BaseException:

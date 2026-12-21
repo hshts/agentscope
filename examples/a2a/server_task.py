@@ -94,6 +94,7 @@ from agentscope.message import (
     URLSource,
     UserMsg,
 )
+from agentscope.middleware import PresentArtifactMiddleware
 from agentscope.skill import LocalSkillLoader
 from agentscope.tool import Bash, Edit, Glob, Read, Toolkit, Write
 
@@ -230,6 +231,9 @@ async def _build_agent(
  
  
             toolkit=toolkit,
+            middlewares=[
+                PresentArtifactMiddleware(workspace_dir=workdir),
+            ],
   
         )
     except BaseException:
@@ -591,6 +595,18 @@ class AgentScopeExecutor(AgentExecutor):
                     # metadata={"ui.kind":"thinking"}
                     )
 
+        
+
+            elif isinstance(event, DataBlockStartEvent):
+                await updater.add_artifact(
+                    parts=[],
+                    artifact_id=event.block_id,
+                    name=event.name,
+                    metadata=event.metadata or None,
+                    append=False,
+                    last_chunk=False,
+                )
+
             elif isinstance(event, DataBlockDeltaEvent):
                 await updater.add_artifact(
                     parts=[
@@ -602,6 +618,14 @@ class AgentScopeExecutor(AgentExecutor):
                     ],
                     artifact_id=event.block_id,
                     append=True,
+                )
+
+            elif isinstance(event, DataBlockEndEvent):
+                await updater.add_artifact(
+                    parts=[],
+                    artifact_id=event.block_id,
+                    append=True,
+                    last_chunk=True,
                 )
             
             elif isinstance(event, ThinkingBlockStartEvent):
