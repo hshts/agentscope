@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from utils import MockModel
 
@@ -258,7 +258,10 @@ class PresentArtifactMiddlewareTest(IsolatedAsyncioTestCase):
         content = b"hello artifact\n"
         artifact.write_bytes(content)
 
-        middleware = PresentArtifactMiddleware(workspace_dir=workspace)
+        middleware = PresentArtifactMiddleware(
+            workspace_dir=workspace,
+            file_service_url="",
+        )
         events = _write_call_events(
             tool_name="Write",
             args={
@@ -319,7 +322,10 @@ class PresentArtifactMiddlewareTest(IsolatedAsyncioTestCase):
                 ],
             ),
         ]
-        middleware = PresentArtifactMiddleware(workspace_dir=workspace)
+        middleware = PresentArtifactMiddleware(
+            workspace_dir=workspace,
+            file_service_url="",
+        )
         events = _write_call_events(tool_name="add_file")
 
         emitted = await _run_reply(
@@ -355,6 +361,7 @@ class PresentArtifactMiddlewareTest(IsolatedAsyncioTestCase):
         middleware = PresentArtifactMiddleware(
             workspace_dir="/workspace",
             backend=backend,
+            file_service_url="",
         )
         events = _write_call_events(
             tool_name="mcp__filesystem__write_file",
@@ -386,7 +393,10 @@ class PresentArtifactMiddlewareTest(IsolatedAsyncioTestCase):
         workspace = self.workspace
         artifact = workspace / "a.txt"
         artifact.write_text("a", encoding="utf-8")
-        middleware = PresentArtifactMiddleware(workspace_dir=workspace)
+        middleware = PresentArtifactMiddleware(
+            workspace_dir=workspace,
+            file_service_url="",
+        )
 
         failed = _write_call_events(
             tool_name="Write",
@@ -409,7 +419,10 @@ class PresentArtifactMiddlewareTest(IsolatedAsyncioTestCase):
             tool_name="Write",
             args={"file_path": str(workspace / "missing.txt")},
         )
-        middleware = PresentArtifactMiddleware(workspace_dir=workspace)
+        middleware = PresentArtifactMiddleware(
+            workspace_dir=workspace,
+            file_service_url="",
+        )
         emitted = await _run_reply(middleware, _agent(), missing)
         self.assertEqual(emitted, missing)
 
@@ -418,6 +431,7 @@ class PresentArtifactMiddlewareTest(IsolatedAsyncioTestCase):
         small_limit = PresentArtifactMiddleware(
             workspace_dir=workspace,
             max_bytes=4,
+            file_service_url="",
         )
         big_call = _write_call_events(
             tool_name="Edit",
@@ -463,6 +477,259 @@ class PresentArtifactMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertIsInstance(delta, DataBlockDeltaEvent)
         self.assertIsNone(delta.data)
         self.assertEqual(delta.url, "https://example.com/files/a.txt")
+
+    async def test_uploads_artifact_via_presigned_file_service(self) -> None:
+        workspace = self.workspace
+        artifact = workspace / "out.txt"
+        content = b"uploaded artifact"
+        artifact.write_bytes(content)
+        calls: list[tuple] = []
+        responses = [
+            _FakeResponse(
+                {
+                    "status": 0,
+                    "data": {
+                        "uploaded": False,
+                        "upload_id": "up-1",
+                        "url": "https://oss.example.com/put",
+                        "headers": {"X-Test": "1"},
+                    },
+                },
+            ),
+            _FakeResponse({"status": 0, "data": {}}),
+            _FakeResponse(
+                {
+                    "status": 0,
+                    "data": {
+                        "file_id": "file-1",
+                        "url": "https://cdn.example.com/out.txt",
+                    },
+                },
+            ),
+        ]
+        middleware = PresentArtifactMiddleware(
+            workspace_dir=workspace,
+            file_service_url="http://alpha.local/",
+            file_service_uid=42,
+            file_service_scene="bug",
+        )
+        events = _write_call_events(
+            tool_name="Write",
+            args={"file_path": str(artifact)},
+        )
+
+        with patch(
+            "httpx.AsyncClient",
+            lambda **kwargs: _FakeAsyncClient(
+                kwargs=kwargs,
+                responses=responses,
+                calls=calls,
+            ),
+        ):
+            emitted = await _run_reply(middleware, _agent(), events)
+
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "POST",
+                    "http://alpha.local/social/api/user/file/upload/init",
+                    {
+                        "uid": 42,
+                        "name": "out.txt",
+                        "size": len(content),
+                        "mime_type": "text/plain",
+                        "hash": "25c656b6d914443969383cfc4fc8669b"
+                        "88e3664a4fb5492a795301b9172f08d6",
+                        "hash_algo": "sha256",
+                        "scene": "bug",
+                    },
+                ),
+                (
+                    "PUT",
+                    "https://oss.example.com/put",
+                    content,
+                    {"X-Test": "1"},
+                ),
+                (
+                    "POST",
+                    (
+                        "http://alpha.local/social/api/user/file/"
+                        "upload/complete"
+                    ),
+                    {"uid": 42, "upload_id": "up-1"},
+                ),
+            ],
+        )
+        start, delta, end = emitted[-3:]
+        self.assertEqual(
+            delta.url,
+            "https://cdn.example.com/out.txt",
+        )
+        self.assertIsNone(delta.data)
+        for evt in (start, delta, end):
+            self.assertEqual(evt.metadata["file_id"], "file-1")
+            self.assertEqual(
+                evt.metadata["artifact"]["file_id"],
+                "file-1",
+            )
+            self.assertEqual(
+                evt.metadata["artifact"]["url"],
+                "https://cdn.example.com/out.txt",
+            )
+
+    async def test_uploads_artifact_via_rapid_upload_hit(self) -> None:
+        workspace = self.workspace
+        artifact = workspace / "a.txt"
+        artifact.write_bytes(b"same content")
+        calls: list[tuple] = []
+        responses = [
+            _FakeResponse(
+                {
+                    "status": 0,
+                    "data": {
+                        "uploaded": True,
+                        "file": {
+                            "file_id": "file-2",
+                            "url": "https://cdn.example.com/a.txt",
+                        },
+                    },
+                },
+            ),
+        ]
+        middleware = PresentArtifactMiddleware(
+            workspace_dir=workspace,
+            file_service_url="http://alpha.local",
+            file_service_uid="7",
+        )
+        events = _write_call_events(
+            tool_name="Write",
+            args={"file_path": str(artifact)},
+        )
+
+        with patch(
+            "httpx.AsyncClient",
+            lambda **kwargs: _FakeAsyncClient(
+                kwargs=kwargs,
+                responses=responses,
+                calls=calls,
+            ),
+        ):
+            emitted = await _run_reply(middleware, _agent(), events)
+
+        self.assertEqual(len(calls), 1)
+        delta = emitted[-2]
+        self.assertEqual(delta.url, "https://cdn.example.com/a.txt")
+        self.assertIsNone(delta.data)
+        self.assertEqual(emitted[-1].metadata["file_id"], "file-2")
+
+    async def test_file_service_failure_falls_back_to_inline(self) -> None:
+        workspace = self.workspace
+        artifact = workspace / "b.txt"
+        artifact.write_bytes(b"inline content")
+        middleware = PresentArtifactMiddleware(
+            workspace_dir=workspace,
+            file_service_url="http://alpha.local",
+            file_service_uid=1,
+        )
+        events = _write_call_events(
+            tool_name="Write",
+            args={"file_path": str(artifact)},
+        )
+
+        with patch(
+            "httpx.AsyncClient",
+            lambda **kwargs: _FakeAsyncClient(
+                kwargs=kwargs,
+                responses=[_FakeResponse({}, status_code=500)],
+                calls=[],
+            ),
+        ):
+            emitted = await _run_reply(middleware, _agent(), events)
+
+        delta = emitted[-2]
+        self.assertIsNone(delta.url)
+        self.assertEqual(
+            base64.b64decode(delta.data or ""),
+            b"inline content",
+        )
+        self.assertNotIn("file_id", emitted[-1].metadata)
+
+    def test_file_service_defaults(self) -> None:
+        middleware = PresentArtifactMiddleware(workspace_dir=self.workspace)
+        self.assertEqual(
+            (
+                middleware._file_service_url,
+                middleware._file_service_uid,
+            ),
+            ("http://127.0.0.1:5001", 1001),
+        )
+
+    def test_file_service_url_requires_uid(self) -> None:
+        with self.assertRaises(ValueError):
+            PresentArtifactMiddleware(
+                workspace_dir=self.workspace,
+                file_service_url="http://alpha.local",
+                file_service_uid=None,
+            )
+
+
+class _FakeResponse:
+    """Minimal stand-in for ``httpx.Response``."""
+
+    def __init__(self, payload: dict, status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    @property
+    def text(self) -> str:
+        """Raw response body."""
+        return json.dumps(self._payload)
+
+    def raise_for_status(self) -> None:
+        """Raise on HTTP error statuses."""
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> dict:
+        """Return the scripted JSON payload."""
+        return self._payload
+
+
+class _FakeAsyncClient:
+    """Scripted ``httpx.AsyncClient`` recording every request."""
+
+    def __init__(
+        self,
+        *,
+        kwargs: dict,
+        responses: list[_FakeResponse],
+        calls: list[tuple],
+    ) -> None:
+        self.kwargs = kwargs
+        self._responses = responses
+        self._calls = calls
+
+    async def __aenter__(self) -> "_FakeAsyncClient":
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+    async def post(self, url: str, json: dict | None = None) -> Any:
+        """Record a POST and return the next scripted response."""
+        self._calls.append(("POST", url, json))
+        return self._responses.pop(0)
+
+    async def put(
+        self,
+        url: str,
+        content: bytes | None = None,
+        headers: dict | None = None,
+    ) -> Any:
+        """Record a PUT and return the next scripted response."""
+        self._calls.append(("PUT", url, content, headers))
+        return self._responses.pop(0)
 
 
 class _AddFileTool(ToolBase):
@@ -549,7 +816,10 @@ class PresentArtifactAgentIntegrationTest(IsolatedAsyncioTestCase):
             model=model,
             toolkit=toolkit,
             middlewares=[
-                PresentArtifactMiddleware(workspace_dir=workspace),
+                PresentArtifactMiddleware(
+                    workspace_dir=workspace,
+                    file_service_url="",
+                ),
             ],
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
