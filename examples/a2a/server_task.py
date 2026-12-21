@@ -610,11 +610,18 @@ class AgentScopeExecutor(AgentExecutor):
             elif isinstance(event, DataBlockDeltaEvent):
                 await updater.add_artifact(
                     parts=[
-                        Part(
-                            data=_json_value(event.model_dump(mode="json")),
-                            metadata={"mimeType": event.media_type},
-                            media_type=event.media_type,
-                        )
+                        # Part(
+                        #     data=_json_value(event.data if event.data else None),
+                        #     metadata=event.metadata or None,
+                        #     media_type=event.media_type or None,
+                        #     # media_type='application/octet-stream' if event.data else None,
+                        # ),
+                         Part(
+                            url=event.url if event.url  else None,
+                            metadata=event.metadata or None,
+                            media_type=event.media_type or None,
+                        ),
+
                     ],
                     artifact_id=event.block_id,
                     append=True,

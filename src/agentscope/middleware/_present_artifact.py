@@ -17,6 +17,7 @@ to customize how a file is loaded or presented (for example, returning a
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -142,6 +143,13 @@ _INTERNAL_DOTS = frozenset({".skills", ".mcp", ".agentscope", ".git"})
 #: this is skipped rather than flooding the event stream.
 DEFAULT_MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
 
+#: Default alpha-api file service base URL, used when an artifact
+#: upload service is not explicitly configured.
+DEFAULT_FILE_SERVICE_URL = "http://127.0.0.1:5001"
+
+#: Default social user id passed to the file service upload endpoints.
+DEFAULT_FILE_SERVICE_UID = 1001
+
 
 class ArtifactRef(BaseModel):
     """One workspace file artifact to present."""
@@ -163,6 +171,12 @@ class ArtifactRef(BaseModel):
 
     agent_id: str = ""
     """Producer agent id / name, when known."""
+
+    url: str = ""
+    """Download URL, when the artifact was uploaded to a file service."""
+
+    file_id: str = ""
+    """File-service id, when the artifact was uploaded to a file service."""
 
 
 def _tool_base_name(name: str) -> str:
@@ -447,6 +461,30 @@ def _make_artifact_ref(
     )
 
 
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|]')
+
+
+def _safe_upload_name(name: str) -> str:
+    """Normalize *name* into a filename accepted by the file service."""
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("_", (name or "").strip())
+    if not cleaned:
+        cleaned = "artifact"
+    if not _PATH_EXT_RE.search(cleaned):
+        cleaned += ".bin"
+    return cleaned[:200]
+
+
+def _uploaded_file_ref(info: Any) -> tuple[str, str]:
+    """Extract ``(url, file_id)`` from a file-service response payload."""
+    if not isinstance(info, Mapping):
+        raise TypeError("file service returned no file info")
+    url = str(info.get("url") or "")
+    file_id = str(info.get("file_id") or "")
+    if not url or not file_id:
+        raise RuntimeError("file service returned incomplete file info")
+    return url, file_id
+
+
 def _find_tool_call_block(
     agent: "Agent",
     tool_call_id: str,
@@ -497,6 +535,14 @@ class PresentArtifactMiddleware(MiddlewareBase):
     file that cannot be read (or exceeds *max_bytes*) is skipped with a
     warning, never failing the reply.
 
+    When *file_service_url* and *file_service_uid* are given, each
+    artifact is optionally uploaded to the alpha-api file service first
+    (``/social/api/user/file/upload/init`` → presigned ``PUT`` →
+    ``/social/api/user/file/upload/complete``).  The returned URL is put
+    on the emitted ``DataBlock``'s ``URLSource`` and the ``file_id`` is
+    attached to the artifact metadata of the ``DATA_BLOCK_*`` events.
+    Any upload failure falls back to inline base64 presentation.
+
     Example:
         ```python
         agent = Agent(
@@ -522,6 +568,10 @@ class PresentArtifactMiddleware(MiddlewareBase):
         extra_tool_names: Iterable[str] = (),
         max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
         metadata_key: str = "artifact",
+        file_service_url: str = DEFAULT_FILE_SERVICE_URL,
+        file_service_uid: int | str | None = DEFAULT_FILE_SERVICE_UID,
+        file_service_scene: str = "artifact",
+        file_service_timeout: float = 30.0,
     ) -> None:
         """Bind the workspace, artifact tool policy, and size limit.
 
@@ -550,7 +600,34 @@ class PresentArtifactMiddleware(MiddlewareBase):
             metadata_key (`str`, optional):
                 Key under which the artifact metadata is attached to the
                 emitted ``DATA_BLOCK_*`` events.
+            file_service_url (`str`, optional):
+                Base URL of the alpha-api file service.  Defaults to
+                ``DEFAULT_FILE_SERVICE_URL``.  When non-empty together
+                with *file_service_uid*, artifacts are uploaded through
+                the presigned-upload flow and emitted as ``URLSource``
+                blocks carrying the returned URL and ``file_id``;
+                otherwise (or when set to an empty string) the bytes are
+                emitted inline as base64.
+            file_service_uid (`int | str | None`, optional):
+                Social app user id passed to the file service upload
+                endpoints.  Defaults to ``DEFAULT_FILE_SERVICE_UID``;
+                required when *file_service_url* is set.
+            file_service_scene (`str`, optional):
+                Upload scene directory (``artifact`` / ``activity`` /
+                ``moment`` / ``sound`` / ``goodprice`` / ``bug`` /
+                ``profile``).
+            file_service_timeout (`float`, optional):
+                Timeout in seconds for each file-service HTTP request.
         """
+        file_service_url = (file_service_url or "").strip()
+        if file_service_url and file_service_uid is None:
+            raise ValueError(
+                "file_service_uid is required when file_service_url is set",
+            )
+        self._file_service_url = file_service_url.rstrip("/")
+        self._file_service_uid = file_service_uid
+        self._file_service_scene = (file_service_scene or "artifact").strip()
+        self._file_service_timeout = float(file_service_timeout)
         if workspace_dir is None and workspace is not None:
             workspace_dir = getattr(workspace, "workdir", None)
         if backend is None and workspace is not None:
@@ -728,13 +805,136 @@ class PresentArtifactMiddleware(MiddlewareBase):
                 self._max_bytes,
             )
             return None
+        name = artifact.name or posixpath.basename(artifact.path) or None
+        if self._file_service_url:
+            uploaded = await self._upload_to_file_service(artifact, data)
+            if uploaded is not None:
+                url, file_id = uploaded
+                artifact.url = url
+                artifact.file_id = file_id
+                return DataBlock(
+                    name=name,
+                    source=URLSource(
+                        url=url,
+                        media_type=artifact.media_type,
+                    ),
+                )
         return DataBlock(
-            name=artifact.name or posixpath.basename(artifact.path) or None,
+            name=name,
             source=Base64Source(
                 data=base64.b64encode(data).decode("ascii"),
                 media_type=artifact.media_type,
             ),
         )
+
+    async def _upload_to_file_service(
+        self,
+        artifact: ArtifactRef,
+        data: bytes,
+    ) -> tuple[str, str] | None:
+        """Upload artifact bytes through the file-service presigned flow.
+
+        Args:
+            artifact (`ArtifactRef`):
+                The artifact whose bytes are being uploaded.
+            data (`bytes`):
+                The artifact content.
+
+        Returns:
+            `tuple[str, str] | None`: ``(url, file_id)`` on success, or
+            ``None`` when the upload fails or returns unexpected data.
+        """
+        import httpx  # pylint: disable=import-outside-toplevel
+
+        base = self._file_service_url
+        uid = self._file_service_uid
+        name = _safe_upload_name(
+            artifact.name or posixpath.basename(artifact.path),
+        )
+        media_type = artifact.media_type or "application/octet-stream"
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._file_service_timeout,
+            ) as client:
+                init_body = await self._file_service_request(
+                    client.post(
+                        f"{base}/social/api/user/file/upload/init",
+                        json={
+                            "uid": uid,
+                            "name": name,
+                            "size": len(data),
+                            "mime_type": media_type,
+                            "hash": hashlib.sha256(data).hexdigest(),
+                            "hash_algo": "sha256",
+                            "scene": self._file_service_scene,
+                        },
+                    ),
+                )
+                if init_body.get("uploaded"):
+                    return _uploaded_file_ref(init_body.get("file"))
+
+                upload_id = init_body.get("upload_id")
+                put_url = init_body.get("url")
+                if not upload_id or not put_url:
+                    logger.warning(
+                        "File service uploaded neither a file nor a "
+                        "presigned URL (fallback=%r); emitting inline.",
+                        init_body.get("fallback"),
+                    )
+                    return None
+
+                put_resp = await client.put(
+                    str(put_url),
+                    content=data,
+                    headers=init_body.get("headers") or {},
+                )
+                put_resp.raise_for_status()
+
+                complete_body = await self._file_service_request(
+                    client.post(
+                        f"{base}/social/api/user/file/upload/complete",
+                        json={"uid": uid, "upload_id": upload_id},
+                    ),
+                )
+                return _uploaded_file_ref(complete_body)
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Failed to upload artifact %s to the file service; "
+                "emitting inline instead.",
+                artifact.path,
+                exc_info=True,
+            )
+            return None
+
+    @staticmethod
+    async def _file_service_request(request: Any) -> dict[str, Any]:
+        """Await *request* and unwrap the ``{status, data}`` envelope.
+
+        Args:
+            request (`Any`):
+                An awaitable ``httpx`` response.
+
+        Returns:
+            `dict[str, Any]`: The ``data`` mapping returned by the service.
+        """
+        response = await request
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"file service HTTP {response.status_code}: "
+                f"{getattr(response, 'text', '')}",
+            )
+        payload = response.json()
+        if not isinstance(payload, Mapping) or payload.get("status") != 0:
+            message = (
+                payload.get("message")
+                if isinstance(payload, Mapping)
+                else payload
+            )
+            raise RuntimeError(f"file service error: {message}")
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            raise TypeError("file service returned invalid data")
+        return dict(data)
 
     async def _read_artifact(self, path: str) -> bytes | None:
         """Load artifact bytes from the backend or local filesystem."""
@@ -797,7 +997,12 @@ class PresentArtifactMiddleware(MiddlewareBase):
 
     def _event_metadata(self, artifact: ArtifactRef) -> dict[str, Any]:
         """Metadata attached to each emitted ``DATA_BLOCK_*`` event."""
-        return {self._metadata_key: artifact.model_dump(mode="json")}
+        metadata: dict[str, Any] = {
+            self._metadata_key: artifact.model_dump(mode="json"),
+        }
+        if artifact.file_id:
+            metadata["file_id"] = artifact.file_id
+        return metadata
 
     async def _emit_artifact(
         self,
@@ -854,6 +1059,8 @@ class PresentArtifactMiddleware(MiddlewareBase):
 
 __all__ = [
     "DEFAULT_ARTIFACT_TOOL_NAMES",
+    "DEFAULT_FILE_SERVICE_UID",
+    "DEFAULT_FILE_SERVICE_URL",
     "DEFAULT_MAX_ARTIFACT_BYTES",
     "ArtifactRef",
     "PresentArtifactMiddleware",
