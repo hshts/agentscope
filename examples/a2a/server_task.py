@@ -218,6 +218,9 @@ async def _build_agent(
                     "returned physical-pixel dimensions."
                 ),
                 _a2ui_processor.prompt_snippet,
+                (
+                    "A2UI 除了buttion等的title，其它正文,疑似长文本一律用datamodel, 然后通过update datamodel来更新内容"
+                )
             ]),
             model=DeepSeekChatModel(
                 credential=DeepSeekCredential(
@@ -620,6 +623,7 @@ class AgentScopeExecutor(AgentExecutor):
                             url=event.url if event.url  else None,
                             metadata=event.metadata or None,
                             media_type=event.media_type or None,
+                            filename=event.metadata.get("artifact", {}).get("name") if event.metadata else None,
                         ),
 
                     ],
